@@ -556,6 +556,10 @@ ul, li {
     opacity: 0.34;
 }
 
+.vc-user[data-host="true"] {
+    color: #ffff00;
+}
+
 @keyframes flash-red {
     50% {
         color: #ff0000;

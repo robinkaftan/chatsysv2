@@ -22,9 +22,9 @@ const defaultState = {
         "Public 3": 0
     },
     rooms: {
-        "Public 1": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false },
-        "Public 2": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false },
-        "Public 3": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false }
+        "Public 1": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false, hostId: "" },
+        "Public 2": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false, hostId: "" },
+        "Public 3": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false, hostId: "" }
     }
 };
 
@@ -51,6 +51,11 @@ let forceMuted = false;
 let speaking = false;
 let loadingTimer = null;
 let pendingRoomName = null;
+let roomHostId = null;
+let hostFailoverTimer = null;
+let sessionCloseTimer = null;
+let sessionClosing = false;
+
 const knownRoomMeta = new Map();
 const roomCryptoKeyCache = new Map();
 
@@ -418,6 +423,135 @@ async function createSignedPacket(room, type, data) {
     return { ...core, tag };
 }
 
+function isPeerActiveInRoom(roomName, peerId) {
+    if (!roomName || !peerId) return false;
+    if (peerId === CLIENT_ID) {
+        return !sections.room?.hidden && hasLoggedIn && state.currentRoom === roomName;
+    }
+    return Boolean(onlinePeersByRoom.get(roomName)?.has(peerId));
+}
+
+function getCurrentRoomHostId(roomName) {
+    const clean = (roomName || "").trim().slice(0, 20);
+    if (!clean) return null;
+    if (roomHostId && isPeerActiveInRoom(clean, roomHostId)) {
+        return roomHostId;
+    }
+    const candidates = [];
+    if (!sections.room?.hidden && hasLoggedIn && state.currentRoom === clean) {
+        candidates.push(CLIENT_ID);
+    }
+    const roomPeers = onlinePeersByRoom.get(clean);
+    if (roomPeers) {
+        for (const peerId of roomPeers.keys()) {
+            if (!candidates.includes(peerId)) {
+                candidates.push(peerId);
+            }
+        }
+    }
+    candidates.sort();
+    roomHostId = candidates[0] || null;
+    if (state.rooms[clean]) {
+        state.rooms[clean].hostId = roomHostId || "";
+    }
+    return roomHostId;
+}
+
+function clearHostTimers() {
+    clearTimeout(hostFailoverTimer);
+    clearInterval(sessionCloseTimer);
+    hostFailoverTimer = null;
+    sessionCloseTimer = null;
+    sessionClosing = false;
+}
+
+function appendSystemMessage(roomName, text) {
+    const clean = ensureRoom(roomName);
+    const roomData = state.rooms[clean];
+    roomData.messages.push({
+        id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        author: "System",
+        text,
+        ts: Date.now(),
+        sending: false,
+        system: true
+    });
+    if (state.currentRoom === clean) {
+        renderRoom();
+    }
+}
+
+function startHostShutdownCountdown(roomName) {
+    if (sessionClosing || state.currentRoom !== roomName) return;
+    sessionClosing = true;
+    let remaining = 5;
+
+    appendSystemMessage(roomName, `Host has left the room! Session closes in ${remaining} seconds!`);
+
+    sessionCloseTimer = setInterval(() => {
+        if (state.currentRoom !== roomName) {
+            clearHostTimers();
+            return;
+        }
+        const nextHost = getCurrentRoomHostId(roomName);
+        if (nextHost && nextHost !== CLIENT_ID && isPeerActiveInRoom(roomName, nextHost)) {
+            clearHostTimers();
+            roomHostId = nextHost;
+            return;
+        }
+        remaining -= 1;
+        if (remaining <= 0) {
+            clearHostTimers();
+            leaveCurrentRoom(true);
+            return;
+        }
+        appendSystemMessage(roomName, `Host has left the room! Session closes in ${remaining} seconds!`);
+    }, 1000);
+}
+
+function handleRoomHostDeparture(roomName, departedPeerId) {
+    if (!roomName || state.currentRoom !== roomName || departedPeerId !== roomHostId) return;
+    roomHostId = null;
+
+    const fallbackHost = getCurrentRoomHostId(roomName);
+    if (fallbackHost) {
+        roomHostId = fallbackHost;
+        return;
+    }
+
+    clearTimeout(hostFailoverTimer);
+    hostFailoverTimer = setTimeout(() => {
+        if (state.currentRoom !== roomName) return;
+        const promoted = getCurrentRoomHostId(roomName);
+        if (promoted) {
+            roomHostId = promoted;
+            return;
+        }
+        startHostShutdownCountdown(roomName);
+    }, 600);
+}
+
+function removePeerFromRoom(roomName, senderId, remotePeerId = null) {
+    const clean = ensureRoom(roomName);
+    onlinePeersByRoom.get(clean)?.delete(senderId);
+
+    if (remotePeerId && peerConnections.has(remotePeerId)) {
+        const conn = peerConnections.get(remotePeerId);
+        peerConnections.delete(remotePeerId);
+        try {
+            conn.close();
+        } catch {}
+    }
+
+    rebuildRoomParticipants(clean);
+    syncPublicCounts();
+    renderTopbar();
+    if (state.currentRoom === clean) {
+        renderRoom();
+    }
+    handleRoomHostDeparture(clean, senderId);
+}
+
 async function verifyAndConsumePacket(rawPacket, viaRelay) {
     if (!rawPacket || typeof rawPacket !== "object") return;
     if (!rawPacket.packetId || !rawPacket.tag || !rawPacket.room || !rawPacket.type || !rawPacket.enc) return;
@@ -442,7 +576,7 @@ async function verifyAndConsumePacket(rawPacket, viaRelay) {
     pruneSeenPackets();
     lastPacketInfo = `Accepted encrypted ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
 
-    if (decrypted.peerId && rawPacket.senderId !== CLIENT_ID) {
+    if (decrypted.peerId && rawPacket.senderId !== CLIENT_ID && rawPacket.type !== "leave") {
         knownPeerIds.add(decrypted.peerId);
         connectToKnownPeer(decrypted.peerId);
     }
@@ -486,21 +620,31 @@ function recordPeerPresence(roomName, senderId, senderName, vcState, roomMeta) {
 
 function pruneStalePeers() {
     const now = Date.now();
+    const departedHosts = [];
     let changed = false;
+
     for (const [roomName, roomPeers] of onlinePeersByRoom.entries()) {
         for (const [peerId, info] of roomPeers.entries()) {
             if (now - info.lastSeen > 18000) {
                 roomPeers.delete(peerId);
+                if (state.currentRoom === roomName && peerId === roomHostId) {
+                    departedHosts.push({ roomName, peerId });
+                }
                 changed = true;
             }
         }
         rebuildRoomParticipants(roomName);
     }
+
     if (changed) {
         syncPublicCounts();
         renderTopbar();
         renderRoom();
     }
+
+    departedHosts.forEach(({ roomName, peerId }) => {
+        handleRoomHostDeparture(roomName, peerId);
+    });
 }
 
 function rebuildRoomParticipants(roomName) {
@@ -508,11 +652,16 @@ function rebuildRoomParticipants(roomName) {
     const clean = ensureRoom(roomName);
     const roomData = state.rooms[clean];
     const me = getActiveUsername();
+    const activeHostId = getCurrentRoomHostId(clean);
     const userEntries = [];
     const vcList = [];
 
     if (!sections.room?.hidden && hasLoggedIn && state.currentRoom === clean) {
-        userEntries.push(me);
+        userEntries.push({
+            id: CLIENT_ID,
+            name: me,
+            isHost: activeHostId === CLIENT_ID
+        });
         if (inCall) {
             const localVc = getLocalVcPayload();
             vcList.push({
@@ -530,7 +679,11 @@ function rebuildRoomParticipants(roomName) {
     if (roomPeers) {
         for (const [peerId, info] of roomPeers.entries()) {
             if (peerId === CLIENT_ID) continue;
-            userEntries.push(info.name);
+            userEntries.push({
+                id: peerId,
+                name: info.name,
+                isHost: activeHostId === peerId
+            });
             if (info.inCall) {
                 vcList.push({
                     id: peerId,
@@ -553,9 +706,19 @@ function applyIncomingPacket(packet) {
     const roomData = state.rooms[roomName];
 
     if (packet.type === "leave") {
-        onlinePeersByRoom.get(roomName)?.delete(packet.senderId);
-    } else {
-        recordPeerPresence(roomName, packet.senderId, packet.senderName, packet.data?.vc, packet.data?.roomMeta);
+        removePeerFromRoom(roomName, packet.senderId, packet.data?.peerId || null);
+        return;
+    }
+
+    recordPeerPresence(roomName, packet.senderId, packet.senderName, packet.data?.vc, packet.data?.roomMeta);
+
+    if (state.currentRoom === roomName) {
+        if (!roomHostId) {
+            roomHostId = getCurrentRoomHostId(roomName);
+        }
+        if (sessionClosing && roomHostId === packet.senderId) {
+            clearHostTimers();
+        }
     }
 
     if (packet.type === "chat") {
@@ -576,7 +739,7 @@ function applyIncomingPacket(packet) {
                 vc: getLocalVcPayload(),
                 roomMeta: getRoomMetaPayload(roomName)
             });
-            const recent = roomData.messages.filter(m => !m.sending).slice(-25);
+            const recent = roomData.messages.filter(m => !m.sending && !m.system).slice(-25);
             if (recent.length > 0) {
                 broadcastPacket("history_sync", { messages: recent });
             }
@@ -861,13 +1024,18 @@ function joinRoomTransports(roomName) {
     }, roomName);
 }
 
-function leaveCurrentRoom() {
+function leaveCurrentRoom(skipBroadcast = false) {
     const roomName = state.currentRoom;
+    clearHostTimers();
+    roomHostId = null;
+
     if (roomName) {
         const slug = roomSlug(roomName);
-        broadcastPacket("leave", {
-            vc: { inCall: false, muted: false, forceMuted: false, speaking: false }
-        }, roomName);
+        if (!skipBroadcast) {
+            broadcastPacket("leave", {
+                vc: { inCall: false, muted: false, forceMuted: false, speaking: false }
+            }, roomName);
+        }
 
         for (const client of mqttClients.values()) {
             if (client && client.connected) {
@@ -906,7 +1074,8 @@ function ensureRoom(roomName) {
             messages: [],
             password: "",
             maxUsers: 0,
-            creatorAnon: false
+            creatorAnon: false,
+            hostId: ""
         };
     }
     return clean;
@@ -1156,9 +1325,15 @@ function renderRoom() {
 
     userListEl.innerHTML = "";
     roomData.users.forEach(u => {
+        const isObj = typeof u === "object" && u !== null;
+        const label = isObj ? u.name : String(u);
+        const isHost = Boolean(isObj && u.isHost);
         const span = document.createElement("span");
         span.className = "vc-user";
-        span.textContent = u;
+        if (isHost) {
+            span.dataset.host = "true";
+        }
+        span.textContent = label;
         userListEl.appendChild(span);
     });
 
@@ -1300,6 +1475,7 @@ function setUsernameAndProceed(newName, nextSection = "idEntry") {
 function startLoadingIntoRoom(roomName) {
     const target = ensureRoom(roomName);
     clearInterval(loadingTimer);
+    clearHostTimers();
     showSection("loading");
 
     let step = 0;
@@ -1312,6 +1488,7 @@ function startLoadingIntoRoom(roomName) {
         if (step >= total) {
             clearInterval(loadingTimer);
             state.currentRoom = target;
+            roomHostId = getCurrentRoomHostId(target) || CLIENT_ID;
             showSection("room");
             joinRoomTransports(target);
             syncPublicCounts();
@@ -1322,11 +1499,14 @@ function startLoadingIntoRoom(roomName) {
 }
 
 async function sendCurrentMessage() {
+    if (sessionClosing) return;
     const rawText = msgInputEl.value;
     const trimmed = rawText.trim();
     if (!trimmed || !state.currentRoom) return;
 
     const roomName = ensureRoom(state.currentRoom);
+    if (!getCurrentRoomHostId(roomName)) return;
+
     const roomData = state.rooms[roomName];
     const cleanText = rawText.slice(0, 400);
     const tempId = `${CLIENT_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1411,7 +1591,8 @@ async function handleCreateRoomSubmit() {
         messages: [],
         password: pw,
         maxUsers,
-        creatorAnon
+        creatorAnon,
+        hostId: CLIENT_ID
     };
     knownRoomMeta.set(clean, { password: pw, maxUsers, creatorAnon, updatedAt: Date.now() });
 
@@ -1555,6 +1736,8 @@ overlaysSection?.addEventListener("click", e => {
 
 clearDataBtn?.addEventListener("click", () => {
     stopMicCapture();
+    clearHostTimers();
+    roomHostId = null;
     inCall = false;
     muted = false;
     forceMuted = false;
