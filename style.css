@@ -45,6 +45,9 @@ section {
 .popup {
     position: absolute;
     width: fit-content;
+    max-width: calc(100vw - 2rem);
+    max-height: calc(100vh - var(--topbar-height) - 2rem);
+    overflow: auto;
     height: fit-content;
     top: 50%;
     left: 50%;
@@ -146,9 +149,12 @@ p {
     background: var(--subpanel);
 }
 
+
 hr,
 .hr {
     width: 100%;
+    min-width: 0;
+    flex-shrink: 0;
     height: 1px;
     display: flex;
     align-items: center;
@@ -285,16 +291,16 @@ section>.hr {
     z-index: 9999;
 }
 
-.left-top > .topbar-entry > .topbar-dropdown {
+.left-top>.topbar-entry>.topbar-dropdown {
     left: 0;
 }
 
-.center-top > .topbar-entry > .topbar-dropdown {
+.center-top>.topbar-entry>.topbar-dropdown {
     left: 50%;
     transform: translateX(-50%);
 }
 
-.right-top > .topbar-entry > .topbar-dropdown {
+.right-top>.topbar-entry>.topbar-dropdown {
     right: 0;
 }
 
@@ -324,7 +330,7 @@ a.topbar-dropdown-entry:active {
 #favRoomsOnlineNotice>* {
     animation: flash-red 1s linear infinite;
     overflow: visible;
-    white-space: nowrap; 
+    white-space: nowrap;
 }
 
 .leftbar {
@@ -353,7 +359,8 @@ a.topbar-dropdown-entry:active {
     white-space: nowrap;
 }
 
-#userList, #vcUserList {
+#userList,
+#vcUserList {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
@@ -494,11 +501,13 @@ a.topbar-dropdown-entry:active {
     cursor: pointer;
 }
 
-.callcontrol:hover, .mutecontrol:hover {
+.callcontrol:hover,
+.mutecontrol:hover {
     background: var(--panel-hover);
 }
 
-.callcontrol:active, .mutecontrol:active {
+.callcontrol:active,
+.mutecontrol:active {
     background: var(--subpanel);
 }
 
@@ -549,11 +558,14 @@ a.topbar-dropdown-entry:active {
     overflow-wrap: anywhere;
 }
 
-ul, li {
+ul,
+li {
     text-align: left;
 }
 
-.message[data-sending="true"] .message-content, .message[data-sending="true"] .message-name, .message[data-sending="true"] .message-img {
+.message[data-sending="true"] .message-content,
+.message[data-sending="true"] .message-name,
+.message[data-sending="true"] .message-img {
     opacity: 0.34;
 }
 
