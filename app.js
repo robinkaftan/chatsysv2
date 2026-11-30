@@ -1,0 +1,1517 @@
+const STORAGE_KEY = "chatsysv2_state_v5";
+const CLIENT_ID = `peer_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+const SPEAKING_THRESHOLD = 0.025;
+
+const MQTT_BROKERS = [
+    { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
+    { id: "hivemq", url: "wss://broker.hivemq.com:8884/mqtt" },
+    { id: "mosquitto", url: "wss://test.mosquitto.org:8081/mqtt" }
+];
+
+const NTFY_SERVERS = [
+    { id: "ntfy_main", base: "https://ntfy.sh" }
+];
+
+const defaultState = {
+    username: "",
+    currentRoom: "",
+    favoriteRooms: [],
+    publicCounts: {
+        "Public 1": 0,
+        "Public 2": 0,
+        "Public 3": 0
+    },
+    rooms: {
+        "Public 1": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false },
+        "Public 2": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false },
+        "Public 3": { users: [], vcUsers: [], messages: [], password: "", maxUsers: 0, creatorAnon: false }
+    }
+};
+
+function loadState() {
+    const fresh = structuredClone(defaultState);
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return fresh;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.favoriteRooms)) {
+            fresh.favoriteRooms = parsed.favoriteRooms
+                .filter(r => typeof r === "string" && r.trim())
+                .map(r => r.trim().slice(0, 20));
+        }
+    } catch {}
+    return fresh;
+}
+
+let state = loadState();
+let hasLoggedIn = false;
+let inCall = false;
+let muted = false;
+let forceMuted = false;
+let speaking = false;
+let loadingTimer = null;
+let pendingRoomName = null;
+const knownRoomMeta = new Map();
+
+let micStream = null;
+let audioCtx = null;
+let analyserNode = null;
+let meterBuffer = null;
+let meterTimer = null;
+let lastBroadcastSpeaking = false;
+
+const seenPackets = new Map();
+const transportStatus = {
+    peerjs: "connecting",
+    emqx: "connecting",
+    hivemq: "connecting",
+    mosquitto: "connecting",
+    ntfy_main: "connecting"
+};
+
+let lastPacketInfo = "No packets received yet";
+let activePeer = null;
+const peerConnections = new Map();
+const knownPeerIds = new Set();
+const mqttClients = new Map();
+const ntfyStreams = [];
+let heartbeatInterval = null;
+const onlinePeersByRoom = new Map();
+
+const sections = {
+    login: document.getElementById("login"),
+    idEntry: document.getElementById("idEntry"),
+    loading: document.getElementById("loading"),
+    room: document.getElementById("room")
+};
+
+const overlaysSection = document.getElementById("overlays");
+const dataManagementPopup = document.getElementById("dataManagement");
+const roomPasswordPopup = document.getElementById("roomPassword");
+const createRoomPopup = document.getElementById("createRoom");
+const roomWarningsPopup = document.getElementById("roomWarnings");
+const settingsPopup = document.getElementById("settingsPopup");
+
+const isRoomMadeByAnonEl = document.getElementById("isRoomMadeByAnon");
+const isRoomPasswordlessEl = document.getElementById("isRoomPasswordless");
+const roomHasManyUsersEl = document.getElementById("roomHasManyUsers");
+const confirmRoomWarningBtn = document.getElementById("confirmRoomWarningBtn") || roomWarningsPopup?.querySelector(".popup-input-btn") || null;
+
+const roomPasswordInput = document.getElementById("roomPasswordInput");
+const enterRoomPasswordBtn = document.getElementById("enterRoomPassword");
+const createRoomPasswordInput = document.getElementById("createRoomPasswordInput");
+const createRoomMaxUsersInput = document.getElementById("createRoomMaxUsersInput");
+const createRoomBtn = createRoomPopup?.querySelector("#createRoomBtn") || document.getElementById("createRoomBtn");
+
+const usernameDisplay = document.getElementById("usernameDisplay");
+const welcomeUsernameDisplay = document.getElementById("welcomeUsernameDisplay");
+const loginUsernameInput = document.getElementById("loginUsernameInput");
+const loginSubmitBtn = document.getElementById("loginSubmitBtn");
+const anonLoginBtn = document.getElementById("anonLoginBtn");
+
+const roomIdInput = document.getElementById("roomIdInput");
+const joinCreateRoomBtn = document.getElementById("joinCreateRoomBtn");
+const joinPublic1Btn = document.getElementById("joinPublic1Btn");
+const joinPublic2Btn = document.getElementById("joinPublic2Btn");
+const joinPublic3Btn = document.getElementById("joinPublic3Btn");
+
+const loadingStatus = document.getElementById("loadingStatus");
+const cancelLoadingBtn = document.getElementById("cancelLoadingBtn");
+
+const roomIDDisplay = document.getElementById("roomIDDisplay");
+const userListEl = document.getElementById("userList");
+const vcUserListEl = document.getElementById("vcUserList");
+const messagesEl = document.querySelector(".messages");
+const msgInputEl = document.querySelector(".msginput");
+const msgSendBtn = document.querySelector(".msgsend");
+const callControlBtn = document.getElementById("callControlBtn");
+const muteControlBtn = document.getElementById("muteControlBtn");
+const pickupIcon = document.getElementById("pickup");
+const hangupIcon = document.getElementById("hangup");
+const unmuteIcon = document.getElementById("unmute");
+const muteIcon = document.getElementById("mute");
+
+const manageDataBtn = document.getElementById("manageDataBtn");
+const switchRoomBtn = document.getElementById("switchRoomBtn");
+const changeNameBtn = document.getElementById("changeNameBtn");
+const settingsBtn = document.getElementById("settingsBtn");
+const dataSummaryText = document.getElementById("dataSummaryText");
+const transportStatusText = document.getElementById("transportStatusText");
+const clearDataBtn = dataManagementPopup?.querySelector("#clearDataBtn") || document.getElementById("clearDataBtn");
+const toggleFavRoomBtn = document.getElementById("toggleFavRoomBtn");
+const leaveCurrentRoomBtn = document.getElementById("leaveCurrentRoomBtn");
+const clearChatBtn = document.getElementById("clearChatBtn");
+
+const favRoomsOnlineNotice = document.getElementById("favRoomsOnlineNotice");
+const favRoomsOnlineCount = document.getElementById("favRoomsOnlineCount");
+const favRoomsOnlineS = document.getElementById("favRoomsOnlineS");
+const favRoomsDropdown = document.getElementById("favRoomsDropdown");
+
+function saveState() {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            favoriteRooms: state.favoriteRooms || []
+        }));
+    } catch {}
+}
+
+function getLocalVcPayload() {
+    const canSpeak = inCall && !muted && !forceMuted;
+    return {
+        inCall: Boolean(inCall),
+        muted: Boolean(muted),
+        forceMuted: Boolean(forceMuted),
+        speaking: Boolean(canSpeak && speaking)
+    };
+}
+
+function applyMicTrackMuteState() {
+    if (!micStream) return;
+    const enabled = inCall && !muted && !forceMuted;
+    micStream.getAudioTracks().forEach(track => {
+        track.enabled = enabled;
+    });
+}
+
+function stopMicCapture() {
+    clearInterval(meterTimer);
+    meterTimer = null;
+    if (micStream) {
+        micStream.getTracks().forEach(t => t.stop());
+        micStream = null;
+    }
+    if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+    }
+    analyserNode = null;
+    meterBuffer = null;
+    speaking = false;
+    lastBroadcastSpeaking = false;
+}
+
+function sampleMicLevel() {
+    if (!inCall || muted || forceMuted || !analyserNode || !meterBuffer) {
+        if (speaking) {
+            speaking = false;
+            renderRoom();
+            broadcastPacket("presence", { vc: getLocalVcPayload() });
+        }
+        return;
+    }
+
+    analyserNode.getFloatTimeDomainData(meterBuffer);
+    let sumSq = 0;
+    for (let i = 0; i < meterBuffer.length; i++) {
+        sumSq += meterBuffer[i] * meterBuffer[i];
+    }
+    const rms = Math.sqrt(sumSq / meterBuffer.length);
+    const isSpeaking = rms > SPEAKING_THRESHOLD;
+
+    if (isSpeaking !== speaking) {
+        speaking = isSpeaking;
+        renderRoom();
+        if (Math.abs(Number(isSpeaking) - Number(lastBroadcastSpeaking)) === 1) {
+            lastBroadcastSpeaking = isSpeaking;
+            broadcastPacket("presence", { vc: getLocalVcPayload() });
+        }
+    }
+}
+
+async function startMicCapture() {
+    stopMicCapture();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+
+    try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+            },
+            video: false
+        });
+        applyMicTrackMuteState();
+
+        const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextCtor) return;
+        audioCtx = new AudioContextCtor();
+        if (audioCtx.state === "suspended") {
+            await audioCtx.resume().catch(() => {});
+        }
+        const source = audioCtx.createMediaStreamSource(micStream);
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 512;
+        meterBuffer = new Float32Array(analyserNode.fftSize);
+        source.connect(analyserNode);
+
+        meterTimer = setInterval(sampleMicLevel, 80);
+    } catch {
+        muted = true;
+        speaking = false;
+        renderRoom();
+    }
+}
+
+function showSection(targetName) {
+    Object.entries(sections).forEach(([name, el]) => {
+        if (!el) return;
+        el.hidden = name !== targetName;
+    });
+}
+
+function openOverlay(popupEl) {
+    if (!popupEl || !overlaysSection) return;
+    overlaysSection.hidden = false;
+    [dataManagementPopup, roomPasswordPopup, createRoomPopup, roomWarningsPopup, settingsPopup].forEach(p => {
+        if (p) p.hidden = p !== popupEl;
+    });
+    refreshOverlayInfo();
+}
+
+function closeOverlays() {
+    if (overlaysSection) overlaysSection.hidden = true;
+    [dataManagementPopup, roomPasswordPopup, createRoomPopup, roomWarningsPopup, settingsPopup].forEach(p => {
+        if (p) p.hidden = true;
+    });
+    pendingRoomName = null;
+}
+
+function getActiveUsername() {
+    return (state.username || "Anonymous").slice(0, 20);
+}
+
+function roomSlug(roomName) {
+    return (roomName || "Public 1")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, "_")
+        .slice(0, 32) || "public_1";
+}
+
+function pruneSeenPackets() {
+    const now = Date.now();
+    for (const [key, ts] of seenPackets.entries()) {
+        if (now - ts > 120000) {
+            seenPackets.delete(key);
+        }
+    }
+}
+
+async function computePacketTag(corePayload) {
+    const canonical = JSON.stringify({
+        packetId: corePayload.packetId,
+        room: corePayload.room,
+        senderId: corePayload.senderId,
+        senderName: corePayload.senderName,
+        type: corePayload.type,
+        ts: corePayload.ts,
+        data: corePayload.data
+    });
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(`chatsysv2_server_tag_${corePayload.room}`),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+    );
+    const sigBuffer = await crypto.subtle.sign("HMAC", keyMaterial, enc.encode(canonical));
+    const bytes = new Uint8Array(sigBuffer);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+        hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+}
+
+async function createSignedPacket(room, type, data) {
+    const core = {
+        packetId: `${CLIENT_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        room,
+        senderId: CLIENT_ID,
+        senderName: getActiveUsername(),
+        type,
+        ts: Date.now(),
+        data: {
+            ...(data || {}),
+            peerId: activePeer?.id || null
+        }
+    };
+    const tag = await computePacketTag(core);
+    return { ...core, tag };
+}
+
+async function verifyAndConsumePacket(rawPacket, viaRelay) {
+    if (!rawPacket || typeof rawPacket !== "object") return;
+    if (!rawPacket.packetId || !rawPacket.tag || !rawPacket.room || !rawPacket.type) return;
+
+    const dedupeKey = `${rawPacket.packetId}:${rawPacket.tag}`;
+    if (seenPackets.has(dedupeKey)) {
+        lastPacketInfo = `Dropped duplicate ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
+        return;
+    }
+
+    const expectedTag = await computePacketTag(rawPacket);
+    if (expectedTag !== rawPacket.tag) {
+        return;
+    }
+
+    seenPackets.set(dedupeKey, Date.now());
+    pruneSeenPackets();
+    lastPacketInfo = `Accepted ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
+
+    if (rawPacket.data?.peerId && rawPacket.senderId !== CLIENT_ID) {
+        knownPeerIds.add(rawPacket.data.peerId);
+        connectToKnownPeer(rawPacket.data.peerId);
+    }
+
+    if (rawPacket.senderId === CLIENT_ID) {
+        return;
+    }
+
+    applyIncomingPacket(rawPacket);
+}
+
+function recordPeerPresence(roomName, senderId, senderName, vcState, roomMeta) {
+    if (!onlinePeersByRoom.has(roomName)) {
+        onlinePeersByRoom.set(roomName, new Map());
+    }
+    const roomPeers = onlinePeersByRoom.get(roomName);
+    const prev = roomPeers.get(senderId);
+    const cleanName = (senderName || prev?.name || "Anonymous").slice(0, 20);
+    roomPeers.set(senderId, {
+        name: cleanName,
+        lastSeen: Date.now(),
+        inCall: vcState ? Boolean(vcState.inCall) : Boolean(prev?.inCall),
+        muted: vcState ? Boolean(vcState.muted) : Boolean(prev?.muted),
+        forceMuted: vcState ? Boolean(vcState.forceMuted) : Boolean(prev?.forceMuted),
+        speaking: vcState ? Boolean(vcState.speaking && !vcState.muted && !vcState.forceMuted) : false
+    });
+    if (roomMeta && typeof roomMeta === "object") {
+        const existingMeta = knownRoomMeta.get(roomName);
+        knownRoomMeta.set(roomName, {
+            password: typeof roomMeta.password === "string" ? roomMeta.password : (existingMeta?.password || ""),
+            maxUsers: Number.isFinite(Number(roomMeta.maxUsers)) && Number(roomMeta.maxUsers) > 0 ? Math.floor(Number(roomMeta.maxUsers)) : (existingMeta?.maxUsers || 0),
+            creatorAnon: typeof roomMeta.creatorAnon === "boolean" ? roomMeta.creatorAnon : (existingMeta?.creatorAnon ?? (cleanName === "Anonymous")),
+            updatedAt: Date.now()
+        });
+    }
+}
+
+function pruneStalePeers() {
+    const now = Date.now();
+    let changed = false;
+    for (const [roomName, roomPeers] of onlinePeersByRoom.entries()) {
+        for (const [peerId, info] of roomPeers.entries()) {
+            if (now - info.lastSeen > 18000) {
+                roomPeers.delete(peerId);
+                changed = true;
+            }
+        }
+        rebuildRoomParticipants(roomName);
+    }
+    if (changed) {
+        syncPublicCounts();
+        renderTopbar();
+        renderRoom();
+    }
+}
+
+function rebuildRoomParticipants(roomName) {
+    if (!roomName) return;
+    const clean = ensureRoom(roomName);
+    const roomData = state.rooms[clean];
+    const me = getActiveUsername();
+    const userEntries = [];
+    const vcList = [];
+
+    if (!sections.room?.hidden && hasLoggedIn && state.currentRoom === clean) {
+        userEntries.push(me);
+        if (inCall) {
+            const localVc = getLocalVcPayload();
+            vcList.push({
+                id: CLIENT_ID,
+                isLocal: true,
+                name: me,
+                speaking: localVc.speaking,
+                muted: localVc.muted,
+                forceMuted: localVc.forceMuted
+            });
+        }
+    }
+
+    const roomPeers = onlinePeersByRoom.get(clean);
+    if (roomPeers) {
+        for (const [peerId, info] of roomPeers.entries()) {
+            if (peerId === CLIENT_ID) continue;
+            userEntries.push(info.name);
+            if (info.inCall) {
+                vcList.push({
+                    id: peerId,
+                    isLocal: false,
+                    name: info.name,
+                    speaking: Boolean(info.speaking && !info.muted && !info.forceMuted),
+                    muted: Boolean(info.muted),
+                    forceMuted: Boolean(info.forceMuted)
+                });
+            }
+        }
+    }
+
+    roomData.users = userEntries;
+    roomData.vcUsers = vcList;
+}
+
+function applyIncomingPacket(packet) {
+    const roomName = ensureRoom(packet.room);
+    const roomData = state.rooms[roomName];
+
+    if (packet.type === "leave") {
+        onlinePeersByRoom.get(roomName)?.delete(packet.senderId);
+    } else {
+        recordPeerPresence(roomName, packet.senderId, packet.senderName, packet.data?.vc, packet.data?.roomMeta);
+    }
+
+    if (packet.type === "chat") {
+        const msgId = packet.packetId;
+        const alreadyStored = roomData.messages.some(m => m.id === msgId);
+        if (!alreadyStored && packet.data?.text) {
+            roomData.messages.push({
+                id: msgId,
+                author: (packet.senderName || "Anonymous").slice(0, 20),
+                text: String(packet.data.text).slice(0, 400),
+                ts: packet.ts || Date.now()
+            });
+        }
+    } else if (packet.type === "sync_request") {
+        if (!sections.room?.hidden && state.currentRoom === roomName) {
+            broadcastPacket("presence", {
+                vc: getLocalVcPayload(),
+                roomMeta: getRoomMetaPayload(roomName)
+            });
+            const recent = roomData.messages.slice(-25);
+            if (recent.length > 0) {
+                broadcastPacket("history_sync", { messages: recent });
+            }
+        }
+    } else if (packet.type === "history_sync") {
+        const incoming = Array.isArray(packet.data?.messages) ? packet.data.messages : [];
+        let added = false;
+        incoming.forEach(m => {
+            if (!m?.id || !m?.text) return;
+            if (!roomData.messages.some(existing => existing.id === m.id)) {
+                roomData.messages.push({
+                    id: m.id,
+                    author: String(m.author || "Anonymous").slice(0, 20),
+                    text: String(m.text).slice(0, 400),
+                    ts: m.ts || Date.now()
+                });
+                added = true;
+            }
+        });
+        if (added) {
+            roomData.messages.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+        }
+    }
+
+    rebuildRoomParticipants(roomName);
+    syncPublicCounts();
+    renderTopbar();
+    if (state.currentRoom === roomName) {
+        renderRoom();
+    }
+}
+
+function getRoomMetaPayload(roomName) {
+    const clean = ensureRoom(roomName);
+    const r = state.rooms[clean];
+    const remoteMeta = knownRoomMeta.get(clean);
+    return {
+        password: r.password || remoteMeta?.password || "",
+        maxUsers: r.maxUsers || remoteMeta?.maxUsers || 0,
+        creatorAnon: typeof r.creatorAnon === "boolean" ? r.creatorAnon : Boolean(remoteMeta?.creatorAnon)
+    };
+}
+
+function probeRoomExistence(roomName, timeoutMs = 900) {
+    const clean = (roomName || "").trim().slice(0, 20);
+    return new Promise(resolve => {
+        if (!clean) {
+            resolve(false);
+            return;
+        }
+        if (isKnownRoom(clean)) {
+            resolve(true);
+            return;
+        }
+
+        const slug = roomSlug(clean);
+        const tempSources = [];
+        let settled = false;
+
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            tempSources.forEach(fn => {
+                try {
+                    fn();
+                } catch {}
+            });
+            resolve(isKnownRoom(clean));
+        };
+
+        const timer = setTimeout(finish, timeoutMs);
+
+        for (const client of mqttClients.values()) {
+            if (client && client.connected) {
+                const topic = `chatsysv2/rooms/${slug}`;
+                const onMsg = (t, payload) => {
+                    if (t !== topic) return;
+                    try {
+                        const parsed = JSON.parse(payload.toString());
+                        verifyAndConsumePacket(parsed, "mqtt_probe").then(() => {
+                            if (isKnownRoom(clean)) finish();
+                        });
+                    } catch {}
+                };
+                try {
+                    client.subscribe(topic);
+                    client.on("message", onMsg);
+                    tempSources.push(() => {
+                        try {
+                            client.off("message", onMsg);
+                        } catch {}
+                    });
+                } catch {}
+            }
+        }
+
+        for (const srv of NTFY_SERVERS) {
+            try {
+                const es = new EventSource(`${srv.base}/chatsysv2_${slug}/sse`);
+                es.onmessage = event => {
+                    try {
+                        const envelope = JSON.parse(event.data);
+                        if (envelope?.message) {
+                            const packet = JSON.parse(envelope.message);
+                            verifyAndConsumePacket(packet, srv.id).then(() => {
+                                if (isKnownRoom(clean)) finish();
+                            });
+                        }
+                    } catch {}
+                };
+                tempSources.push(() => {
+                    try {
+                        es.close();
+                    } catch {}
+                });
+            } catch {}
+        }
+
+        broadcastPacket("sync_request", {
+            vc: getLocalVcPayload(),
+            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
+        }, clean);
+    });
+}
+
+async function broadcastPacket(type, data, targetRoom = state.currentRoom) {
+    if (!targetRoom) return;
+    const packet = await createSignedPacket(targetRoom, type, data);
+    seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
+    const serialized = JSON.stringify(packet);
+    const slug = roomSlug(targetRoom);
+
+    for (const conn of peerConnections.values()) {
+        if (conn.open) {
+            try {
+                conn.send(packet);
+            } catch {}
+        }
+    }
+
+    for (const [id, client] of mqttClients.entries()) {
+        if (client && client.connected) {
+            try {
+                client.publish(`chatsysv2/rooms/${slug}`, serialized, { qos: 0 });
+                client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
+                transportStatus[id] = "online";
+            } catch {}
+        }
+    }
+
+    for (const srv of NTFY_SERVERS) {
+        fetch(`${srv.base}/chatsysv2_${slug}`, {
+            method: "POST",
+            body: serialized
+        }).then(res => {
+            if (res.ok) transportStatus[srv.id] = "online";
+        }).catch(() => {
+            transportStatus[srv.id] = "degraded";
+        });
+    }
+}
+
+function setupMqttTransports() {
+    if (typeof mqtt === "undefined") return;
+    MQTT_BROKERS.forEach(broker => {
+        try {
+            const client = mqtt.connect(broker.url, {
+                clientId: `${CLIENT_ID}_${broker.id}`,
+                clean: true,
+                reconnectPeriod: 4000,
+                connectTimeout: 8000
+            });
+
+            client.on("connect", () => {
+                transportStatus[broker.id] = "online";
+                client.subscribe("chatsysv2/global/presence");
+                if (state.currentRoom) {
+                    client.subscribe(`chatsysv2/rooms/${roomSlug(state.currentRoom)}`);
+                }
+                refreshOverlayInfo();
+            });
+
+            client.on("reconnect", () => {
+                transportStatus[broker.id] = "reconnecting";
+            });
+
+            client.on("error", () => {
+                transportStatus[broker.id] = "error";
+            });
+
+            client.on("message", (_topic, payload) => {
+                try {
+                    const parsed = JSON.parse(payload.toString());
+                    verifyAndConsumePacket(parsed, broker.id);
+                } catch {}
+            });
+
+            mqttClients.set(broker.id, client);
+        } catch {
+            transportStatus[broker.id] = "error";
+        }
+    });
+}
+
+function closeNtfyStreams() {
+    while (ntfyStreams.length > 0) {
+        const es = ntfyStreams.pop();
+        try {
+            es.close();
+        } catch {}
+    }
+}
+
+function setupNtfyStreams(roomName) {
+    closeNtfyStreams();
+    if (!roomName) return;
+
+    const slug = roomSlug(roomName);
+    NTFY_SERVERS.forEach(srv => {
+        try {
+            const es = new EventSource(`${srv.base}/chatsysv2_${slug}/sse`);
+            es.onopen = () => {
+                transportStatus[srv.id] = "online";
+                refreshOverlayInfo();
+            };
+            es.onmessage = event => {
+                try {
+                    const envelope = JSON.parse(event.data);
+                    if (envelope?.message) {
+                        const packet = JSON.parse(envelope.message);
+                        verifyAndConsumePacket(packet, srv.id);
+                    }
+                } catch {}
+            };
+            es.onerror = () => {
+                transportStatus[srv.id] = "reconnecting";
+            };
+            ntfyStreams.push(es);
+        } catch {
+            transportStatus[srv.id] = "error";
+        }
+    });
+}
+
+function bindPeerConnection(conn) {
+    if (!conn || !conn.peer || conn.peer === activePeer?.id || peerConnections.has(conn.peer)) return;
+    peerConnections.set(conn.peer, conn);
+
+    conn.on("open", () => {
+        transportStatus.peerjs = "online";
+        broadcastPacket("presence", {
+            vc: getLocalVcPayload(),
+            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
+        });
+    });
+
+    conn.on("data", data => {
+        verifyAndConsumePacket(data, "peerjs");
+    });
+
+    conn.on("close", () => {
+        peerConnections.delete(conn.peer);
+    });
+
+    conn.on("error", () => {
+        peerConnections.delete(conn.peer);
+    });
+}
+
+function connectToKnownPeer(remotePeerId) {
+    if (!activePeer || !activePeer.open || !remotePeerId || remotePeerId === activePeer.id || peerConnections.has(remotePeerId)) {
+        return;
+    }
+    try {
+        const conn = activePeer.connect(remotePeerId, { reliable: true });
+        bindPeerConnection(conn);
+    } catch {}
+}
+
+function destroyPeerInstance() {
+    if (activePeer) {
+        try {
+            activePeer.destroy();
+        } catch {}
+        activePeer = null;
+    }
+    peerConnections.clear();
+}
+
+function createPeerInstance(desiredId = null) {
+    if (typeof Peer === "undefined") return;
+    destroyPeerInstance();
+
+    const peer = desiredId ? new Peer(desiredId) : new Peer();
+    activePeer = peer;
+
+    peer.on("open", () => {
+        transportStatus.peerjs = "online";
+        for (const id of knownPeerIds) {
+            connectToKnownPeer(id);
+        }
+        broadcastPacket("presence", {
+            vc: getLocalVcPayload(),
+            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
+        });
+        refreshOverlayInfo();
+    });
+
+    peer.on("connection", conn => {
+        bindPeerConnection(conn);
+    });
+
+    peer.on("error", err => {
+        if (desiredId && err?.type === "unavailable-id") {
+            createPeerInstance(null);
+            return;
+        }
+        transportStatus.peerjs = "fallback";
+    });
+}
+
+function setupPeerMesh(roomName) {
+    if (!roomName) return;
+    const slug = roomSlug(roomName);
+    const hostId = `chatsysv2_host_${slug}`;
+    createPeerInstance(hostId);
+}
+
+function joinRoomTransports(roomName) {
+    const slug = roomSlug(roomName);
+    for (const client of mqttClients.values()) {
+        if (client && client.connected) {
+            client.subscribe(`chatsysv2/rooms/${slug}`);
+        }
+    }
+    setupNtfyStreams(roomName);
+    setupPeerMesh(roomName);
+    broadcastPacket("sync_request", {
+        vc: getLocalVcPayload(),
+        roomMeta: getRoomMetaPayload(roomName)
+    }, roomName);
+}
+
+function leaveCurrentRoom() {
+    const roomName = state.currentRoom;
+    if (roomName) {
+        const slug = roomSlug(roomName);
+        broadcastPacket("leave", {
+            vc: { inCall: false, muted: false, forceMuted: false, speaking: false }
+        }, roomName);
+
+        for (const client of mqttClients.values()) {
+            if (client && client.connected) {
+                try {
+                    client.unsubscribe(`chatsysv2/rooms/${slug}`);
+                } catch {}
+            }
+        }
+    }
+
+    stopMicCapture();
+    inCall = false;
+    muted = false;
+    forceMuted = false;
+    speaking = false;
+    state.currentRoom = "";
+
+    closeNtfyStreams();
+    destroyPeerInstance();
+
+    if (roomName) {
+        rebuildRoomParticipants(roomName);
+    }
+    syncPublicCounts();
+    renderTopbar();
+    renderRoom();
+    showSection("idEntry");
+}
+
+function ensureRoom(roomName) {
+    const clean = (roomName || "Public 1").trim().slice(0, 20) || "Public 1";
+    if (!state.rooms[clean]) {
+        state.rooms[clean] = {
+            users: [],
+            vcUsers: [],
+            messages: [],
+            password: "",
+            maxUsers: 0,
+            creatorAnon: false
+        };
+    }
+    return clean;
+}
+
+function isRoomOccupiedRemotely(roomName) {
+    const clean = (roomName || "").trim().slice(0, 20);
+    if (!clean) return false;
+    const roomPeers = onlinePeersByRoom.get(clean);
+    if (!roomPeers) return false;
+    for (const peerId of roomPeers.keys()) {
+        if (peerId !== CLIENT_ID) return true;
+    }
+    return false;
+}
+
+function isKnownRoom(roomName) {
+    const clean = (roomName || "").trim().slice(0, 20);
+    if (!clean) return false;
+    if (["Public 1", "Public 2", "Public 3"].includes(clean)) return true;
+    return Boolean(
+        knownRoomMeta.has(clean) ||
+        isRoomOccupiedRemotely(clean) ||
+        (state.rooms[clean]?.messages?.length ?? 0) > 0
+    );
+}
+
+function getRoomActiveCount(roomName) {
+    const clean = (roomName || "").trim().slice(0, 20);
+    if (!clean) return 0;
+    let count = 0;
+    if (!sections.room?.hidden && hasLoggedIn && state.currentRoom === clean) {
+        count += 1;
+    }
+    const roomPeers = onlinePeersByRoom.get(clean);
+    if (roomPeers) {
+        for (const peerId of roomPeers.keys()) {
+            if (peerId !== CLIENT_ID) {
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+function openRoomWarningsIfNeeded(roomName, onProceed) {
+    const clean = ensureRoom(roomName);
+    const meta = knownRoomMeta.get(clean) || state.rooms[clean] || {};
+    const isAnon = Boolean(meta.creatorAnon);
+    const isPasswordless = !(meta.password || "");
+    const hasManyUsers = getRoomActiveCount(clean) > 20;
+
+    if (!roomWarningsPopup || (!isAnon && !isPasswordless && !hasManyUsers)) {
+        onProceed();
+        return;
+    }
+
+    if (isRoomMadeByAnonEl) isRoomMadeByAnonEl.hidden = !isAnon;
+    if (isRoomPasswordlessEl) isRoomPasswordlessEl.hidden = !isPasswordless;
+    if (roomHasManyUsersEl) roomHasManyUsersEl.hidden = !hasManyUsers;
+
+    pendingRoomName = clean;
+    openOverlay(roomWarningsPopup);
+}
+
+async function requestJoinRoom(roomName) {
+    const clean = (roomName || "").trim().slice(0, 20);
+    if (!clean) {
+        startLoadingIntoRoom("Public 1");
+        return;
+    }
+
+    const exists = await probeRoomExistence(clean);
+    if (!exists) {
+        pendingRoomName = clean;
+        if (createRoomPasswordInput) createRoomPasswordInput.value = "";
+        if (createRoomMaxUsersInput) createRoomMaxUsersInput.value = "";
+        openOverlay(createRoomPopup);
+        return;
+    }
+
+    const meta = knownRoomMeta.get(clean) || state.rooms[clean] || {};
+    const maxUsers = Number(meta.maxUsers) || 0;
+    if (maxUsers > 0 && getRoomActiveCount(clean) >= maxUsers) {
+        return;
+    }
+
+    const requiredPassword = meta.password || "";
+    if (requiredPassword) {
+        pendingRoomName = clean;
+        if (roomPasswordInput) roomPasswordInput.value = "";
+        openOverlay(roomPasswordPopup);
+        return;
+    }
+
+    openRoomWarningsIfNeeded(clean, () => startLoadingIntoRoom(clean));
+}
+
+function syncPublicCounts() {
+    ["Public 1", "Public 2", "Public 3"].forEach(pub => {
+        state.publicCounts[pub] = getRoomActiveCount(pub);
+    });
+    document.getElementById("userCountPublic1").textContent = state.publicCounts["Public 1"];
+    document.getElementById("userCountPublic2").textContent = state.publicCounts["Public 2"];
+    document.getElementById("userCountPublic3").textContent = state.publicCounts["Public 3"];
+}
+
+function renderTopbar() {
+    const displayName = hasLoggedIn ? getActiveUsername() : "Guest";
+    usernameDisplay.textContent = displayName;
+    welcomeUsernameDisplay.textContent = `${getActiveUsername()}!`;
+
+    const favs = state.favoriteRooms || [];
+    const onlineFavs = favs.filter(roomName => getRoomActiveCount(roomName) > 0);
+
+    if (favRoomsOnlineNotice) {
+        favRoomsOnlineNotice.hidden = onlineFavs.length === 0;
+    }
+
+    favRoomsOnlineCount.textContent = onlineFavs.length;
+    favRoomsOnlineS.textContent = onlineFavs.length === 1 ? "" : "s";
+
+    favRoomsDropdown.innerHTML = "";
+    if (onlineFavs.length === 0) {
+        const emptyItem = document.createElement("p");
+        emptyItem.className = "topbar-dropdown-entry";
+        emptyItem.textContent = "No favorite rooms online";
+        favRoomsDropdown.appendChild(emptyItem);
+    } else {
+        onlineFavs.forEach(roomName => {
+            const link = document.createElement("a");
+            link.className = "topbar-dropdown-entry";
+            const count = getRoomActiveCount(roomName);
+            link.textContent = `${roomName} (${count} User${count === 1 ? "" : "s"})`;
+            link.addEventListener("click", () => requestJoinRoom(roomName));
+            favRoomsDropdown.appendChild(link);
+        });
+    }
+}
+
+function renderRoom() {
+    const roomName = state.currentRoom;
+    if (!roomName) {
+        roomIDDisplay.textContent = "";
+        userListEl.innerHTML = "";
+        vcUserListEl.innerHTML = "";
+        messagesEl.innerHTML = "";
+        if (toggleFavRoomBtn) toggleFavRoomBtn.textContent = "Favorite";
+        updateCallButtonUI();
+        return;
+    }
+
+    const clean = ensureRoom(roomName);
+    state.currentRoom = clean;
+    rebuildRoomParticipants(clean);
+    const roomData = state.rooms[clean];
+
+    roomIDDisplay.textContent = clean;
+
+    if (toggleFavRoomBtn) {
+        const isFav = (state.favoriteRooms || []).includes(clean);
+        toggleFavRoomBtn.textContent = isFav ? "Unfavorite" : "Favorite";
+    }
+
+    userListEl.innerHTML = "";
+    roomData.users.forEach(u => {
+        const span = document.createElement("span");
+        span.className = "vc-user";
+        span.textContent = u;
+        userListEl.appendChild(span);
+    });
+
+    vcUserListEl.innerHTML = "";
+    roomData.vcUsers.forEach((vu, idx) => {
+        const span = document.createElement("span");
+        span.className = "vc-user";
+        span.dataset.speaking = String(Boolean(vu.speaking));
+        span.dataset.muted = String(Boolean(vu.muted));
+        span.dataset.forceMuted = String(Boolean(vu.forceMuted));
+        span.textContent = vu.name;
+        span.addEventListener("click", () => {
+            const current = roomData.vcUsers[idx];
+            if (!current) return;
+
+            let nextMuted = Boolean(current.muted);
+            let nextForceMuted = Boolean(current.forceMuted);
+            let nextSpeaking = Boolean(current.speaking);
+
+            if (nextForceMuted) {
+                nextForceMuted = false;
+                nextMuted = false;
+            } else if (nextMuted) {
+                nextForceMuted = true;
+                nextSpeaking = false;
+            } else {
+                nextMuted = true;
+                nextSpeaking = false;
+            }
+
+            if (current.isLocal) {
+                muted = nextMuted;
+                forceMuted = nextForceMuted;
+                speaking = nextSpeaking;
+                applyMicTrackMuteState();
+                renderRoom();
+                broadcastPacket("presence", {
+                    vc: getLocalVcPayload(),
+                    roomMeta: getRoomMetaPayload(clean)
+                });
+            } else {
+                const peerMap = onlinePeersByRoom.get(clean);
+                const peerInfo = peerMap?.get(current.id);
+                if (peerInfo) {
+                    peerInfo.muted = nextMuted;
+                    peerInfo.forceMuted = nextForceMuted;
+                    peerInfo.speaking = nextSpeaking;
+                }
+                renderRoom();
+            }
+        });
+        vcUserListEl.appendChild(span);
+    });
+
+    messagesEl.innerHTML = "";
+    roomData.messages.forEach(msg => {
+        const wrapper = document.createElement("div");
+        wrapper.className = "message";
+
+        const canvas = document.createElement("canvas");
+        canvas.className = "message-img";
+
+        const authorEl = document.createElement("p");
+        authorEl.className = "message-name";
+        authorEl.textContent = msg.author;
+
+        const contentEl = document.createElement("p");
+        contentEl.className = "message-content";
+        const lines = String(msg.text).split("\n");
+        lines.forEach((line, i) => {
+            contentEl.appendChild(document.createTextNode(line));
+            if (i < lines.length - 1) {
+                contentEl.appendChild(document.createElement("br"));
+            }
+        });
+
+        wrapper.appendChild(canvas);
+        wrapper.appendChild(authorEl);
+        wrapper.appendChild(contentEl);
+        messagesEl.appendChild(wrapper);
+    });
+
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    updateCallButtonUI();
+}
+
+function updateCallButtonUI() {
+    if (callControlBtn) {
+        callControlBtn.dataset.inCall = String(inCall);
+    }
+    if (pickupIcon) pickupIcon.style.display = inCall ? "none" : "block";
+    if (hangupIcon) hangupIcon.style.display = inCall ? "block" : "none";
+
+    const isMuted = Boolean(muted || forceMuted);
+    if (muteControlBtn) {
+        muteControlBtn.dataset.muted = String(isMuted);
+        muteControlBtn.dataset.forceMuted = String(Boolean(forceMuted));
+    }
+    if (unmuteIcon) unmuteIcon.style.display = isMuted ? "none" : "block";
+    if (muteIcon) muteIcon.style.display = isMuted ? "block" : "none";
+}
+
+function refreshOverlayInfo() {
+    const roomCount = Object.keys(state.rooms).length;
+    const favCount = (state.favoriteRooms || []).length;
+    if (dataSummaryText) {
+        dataSummaryText.textContent = `User: ${getActiveUsername()} | Rooms: ${roomCount} | Favorites: ${favCount}`;
+    }
+
+    const activeCount = Object.values(transportStatus).filter(v => v === "online").length;
+    const totalCount = Object.keys(transportStatus).length;
+    if (transportStatusText) {
+        transportStatusText.textContent = `Relays online: ${activeCount}/${totalCount} | ${lastPacketInfo}`;
+    }
+
+    if (toggleFavRoomBtn && state.currentRoom) {
+        const isFav = (state.favoriteRooms || []).includes(state.currentRoom);
+        toggleFavRoomBtn.textContent = isFav ? "Unfavorite" : "Favorite";
+    }
+}
+
+function setUsernameAndProceed(newName, nextSection = "idEntry") {
+    const cleaned = (newName || "Anonymous").trim().slice(0, 20) || "Anonymous";
+    state.username = cleaned;
+    hasLoggedIn = true;
+    renderTopbar();
+    renderRoom();
+    showSection(nextSection);
+    if (state.currentRoom) {
+        broadcastPacket("presence", {
+            vc: getLocalVcPayload(),
+            roomMeta: getRoomMetaPayload(state.currentRoom)
+        });
+    }
+}
+
+function startLoadingIntoRoom(roomName) {
+    const target = ensureRoom(roomName);
+    clearInterval(loadingTimer);
+    showSection("loading");
+
+    let step = 0;
+    const total = 10;
+    loadingStatus.textContent = `Loading the gloob floober... (${step}/${total})`;
+
+    loadingTimer = setInterval(() => {
+        step += 1;
+        loadingStatus.textContent = `Loading the gloob floober... (${Math.min(step, total)}/${total})`;
+        if (step >= total) {
+            clearInterval(loadingTimer);
+            state.currentRoom = target;
+            showSection("room");
+            joinRoomTransports(target);
+            syncPublicCounts();
+            renderTopbar();
+            renderRoom();
+        }
+    }, 60);
+}
+
+async function sendCurrentMessage() {
+    const rawText = msgInputEl.value;
+    const trimmed = rawText.trim();
+    if (!trimmed || !state.currentRoom) return;
+
+    const roomName = ensureRoom(state.currentRoom);
+    const roomData = state.rooms[roomName];
+    const cleanText = rawText.slice(0, 400);
+    const packet = await createSignedPacket(roomName, "chat", {
+        text: cleanText,
+        vc: getLocalVcPayload()
+    });
+
+    seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
+    lastPacketInfo = `Sent chat [tag ${packet.tag.slice(0, 8)}]`;
+
+    roomData.messages.push({
+        id: packet.packetId,
+        author: getActiveUsername(),
+        text: cleanText,
+        ts: packet.ts
+    });
+
+    msgInputEl.value = "";
+    msgInputEl.style.height = "auto";
+    renderRoom();
+
+    const serialized = JSON.stringify(packet);
+    const slug = roomSlug(roomName);
+
+    for (const conn of peerConnections.values()) {
+        if (conn.open) {
+            try {
+                conn.send(packet);
+            } catch {}
+        }
+    }
+    for (const client of mqttClients.values()) {
+        if (client && client.connected) {
+            try {
+                client.publish(`chatsysv2/rooms/${slug}`, serialized, { qos: 0 });
+            } catch {}
+        }
+    }
+    for (const srv of NTFY_SERVERS) {
+        fetch(`${srv.base}/chatsysv2_${slug}`, {
+            method: "POST",
+            body: serialized
+        }).catch(() => {});
+    }
+}
+
+enterRoomPasswordBtn?.addEventListener("click", () => {
+    const target = pendingRoomName;
+    if (!target) {
+        closeOverlays();
+        return;
+    }
+    const meta = knownRoomMeta.get(target) || state.rooms[target] || {};
+    const expected = meta.password || "";
+    const entered = (roomPasswordInput?.value || "").trim();
+    if (expected && entered !== expected) {
+        if (roomPasswordInput) roomPasswordInput.value = "";
+        return;
+    }
+    closeOverlays();
+    openRoomWarningsIfNeeded(target, () => startLoadingIntoRoom(target));
+});
+
+roomPasswordInput?.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+        enterRoomPasswordBtn?.click();
+    }
+});
+
+async function handleCreateRoomSubmit() {
+    const target = pendingRoomName;
+    if (!target) {
+        closeOverlays();
+        return;
+    }
+
+    const exists = await probeRoomExistence(target);
+    if (exists) {
+        closeOverlays();
+        requestJoinRoom(target);
+        return;
+    }
+
+    const clean = ensureRoom(target);
+    const pw = (createRoomPasswordInput?.value || "").trim().slice(0, 20);
+    const rawMax = parseInt((createRoomMaxUsersInput?.value || "").trim(), 10);
+    const maxUsers = Number.isFinite(rawMax) && rawMax > 0 ? Math.min(rawMax, 500) : 0;
+    const creatorAnon = getActiveUsername() === "Anonymous";
+
+    state.rooms[clean] = {
+        users: [],
+        vcUsers: [],
+        messages: [],
+        password: pw,
+        maxUsers,
+        creatorAnon
+    };
+    knownRoomMeta.set(clean, { password: pw, maxUsers, creatorAnon, updatedAt: Date.now() });
+
+    closeOverlays();
+    startLoadingIntoRoom(clean);
+}
+
+createRoomBtn?.addEventListener("click", handleCreateRoomSubmit);
+
+confirmRoomWarningBtn?.addEventListener("click", () => {
+    const target = pendingRoomName;
+    closeOverlays();
+    if (target) {
+        startLoadingIntoRoom(target);
+    }
+});
+
+createRoomPasswordInput?.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+        handleCreateRoomSubmit();
+    }
+});
+
+createRoomMaxUsersInput?.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+        handleCreateRoomSubmit();
+    }
+});
+
+loginSubmitBtn?.addEventListener("click", () => {
+    setUsernameAndProceed(loginUsernameInput.value, "idEntry");
+});
+
+loginUsernameInput?.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+        setUsernameAndProceed(loginUsernameInput.value, "idEntry");
+    }
+});
+
+anonLoginBtn?.addEventListener("click", () => {
+    setUsernameAndProceed("Anonymous", "idEntry");
+});
+
+joinCreateRoomBtn?.addEventListener("click", () => {
+    const target = roomIdInput.value.trim() || "Public 1";
+    requestJoinRoom(target);
+});
+
+roomIdInput?.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+        const target = roomIdInput.value.trim() || "Public 1";
+        requestJoinRoom(target);
+    }
+});
+
+joinPublic1Btn?.addEventListener("click", () => requestJoinRoom("Public 1"));
+joinPublic2Btn?.addEventListener("click", () => requestJoinRoom("Public 2"));
+joinPublic3Btn?.addEventListener("click", () => requestJoinRoom("Public 3"));
+
+cancelLoadingBtn?.addEventListener("click", () => {
+    clearInterval(loadingTimer);
+    showSection("idEntry");
+});
+
+msgSendBtn?.addEventListener("click", sendCurrentMessage);
+
+msgInputEl?.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendCurrentMessage();
+    }
+});
+
+callControlBtn?.addEventListener("click", async () => {
+    inCall = !inCall;
+    if (inCall) {
+        muted = false;
+        forceMuted = false;
+        speaking = false;
+        renderRoom();
+        await startMicCapture();
+    } else {
+        stopMicCapture();
+        muted = false;
+        forceMuted = false;
+        speaking = false;
+        renderRoom();
+    }
+    broadcastPacket("presence", {
+        vc: getLocalVcPayload(),
+        roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
+    });
+});
+
+muteControlBtn?.addEventListener("click", () => {
+    if (forceMuted) {
+        forceMuted = false;
+        muted = false;
+    } else {
+        muted = !muted;
+    }
+    if (muted || forceMuted) {
+        speaking = false;
+    }
+    applyMicTrackMuteState();
+    renderRoom();
+    broadcastPacket("presence", {
+        vc: getLocalVcPayload(),
+        roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
+    });
+});
+
+manageDataBtn?.addEventListener("click", () => openOverlay(dataManagementPopup));
+settingsBtn?.addEventListener("click", () => openOverlay(settingsPopup));
+
+switchRoomBtn?.addEventListener("click", () => {
+    closeOverlays();
+    leaveCurrentRoom();
+});
+
+leaveCurrentRoomBtn?.addEventListener("click", () => {
+    closeOverlays();
+    leaveCurrentRoom();
+});
+
+changeNameBtn?.addEventListener("click", () => {
+    closeOverlays();
+    loginUsernameInput.value = hasLoggedIn ? state.username : "";
+    showSection("login");
+});
+
+document.querySelectorAll(".popup-cls").forEach(btn => {
+    btn.addEventListener("click", closeOverlays);
+});
+
+overlaysSection?.addEventListener("click", e => {
+    if (e.target === overlaysSection) {
+        closeOverlays();
+    }
+});
+
+clearDataBtn?.addEventListener("click", () => {
+    stopMicCapture();
+    inCall = false;
+    muted = false;
+    forceMuted = false;
+    speaking = false;
+    hasLoggedIn = false;
+    try {
+        localStorage.removeItem(STORAGE_KEY);
+    } catch {}
+    state = loadState();
+    syncPublicCounts();
+    renderTopbar();
+    renderRoom();
+    refreshOverlayInfo();
+    showSection("login");
+});
+
+toggleFavRoomBtn?.addEventListener("click", () => {
+    const room = state.currentRoom;
+    if (!room) return;
+    const idx = state.favoriteRooms.indexOf(room);
+    if (idx >= 0) {
+        state.favoriteRooms.splice(idx, 1);
+    } else {
+        state.favoriteRooms.push(room);
+    }
+    saveState();
+    renderTopbar();
+    renderRoom();
+    refreshOverlayInfo();
+});
+
+clearChatBtn?.addEventListener("click", () => {
+    if (!state.currentRoom) return;
+    const room = state.rooms[ensureRoom(state.currentRoom)];
+    room.messages = [];
+    renderRoom();
+});
+
+window.addEventListener("beforeunload", () => {
+    stopMicCapture();
+    if (state.currentRoom) {
+        broadcastPacket("leave", {});
+    }
+});
+
+setupMqttTransports();
+
+heartbeatInterval = setInterval(() => {
+    pruneStalePeers();
+    if (hasLoggedIn && state.currentRoom) {
+        broadcastPacket("presence", {
+            vc: getLocalVcPayload(),
+            roomMeta: getRoomMetaPayload(state.currentRoom)
+        });
+    }
+}, 5000);
+
+syncPublicCounts();
+renderTopbar();
+renderRoom();
+showSection(hasLoggedIn ? "idEntry" : "login");

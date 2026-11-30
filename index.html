@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <link rel="stylesheet" href="style.css">
+        <title>chatsysv2</title>
+
+        <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+        <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js" defer></script>
+        <script src="bgeffect.js" defer></script>
+        <script src="app.js" defer></script>
+    </head>
+    <body>
+        <div class="topbar">
+            <div class="left-top">
+                <div class="topbar-entry">chatsysv2
+                    <div class="topbar-dropdown">
+                        <a class="topbar-dropdown-entry" id="manageDataBtn">Manage Data</a>
+                        <a class="topbar-dropdown-entry" id="switchRoomBtn">Leave Room</a>
+                    </div>
+                </div>
+            </div>
+            <div class="center-top">
+                <div class="topbar-entry" id="favRoomsOnlineNotice"><span id="favRoomsOnlineCount">0</span> Favorited room<span id="favRoomsOnlineS">s</span> online!
+                    <div class="topbar-dropdown" id="favRoomsDropdown">
+                        <p class="topbar-dropdown-entry">RoomID (0 Users)</p>
+                    </div>
+                </div>
+            </div>
+            <div class="right-top">
+                <div class="topbar-entry" id="topbarUsernameContainer"><span id="usernameDisplay">OnlyTwentyCharacters</span>
+                    <div class="topbar-dropdown">
+                        <a class="topbar-dropdown-entry" id="changeNameBtn">Change Username</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <section id="overlays" hidden>
+            <div class="popup" id="dataManagement" hidden>
+                <button class="popup-cls">Close</button>
+                <h1>Manage Data</h1>
+                <hr>
+                <p id="dataSummaryText">nothing yet</p>
+                <p id="transportStatusText"></p>
+                <button class="popup-input-btn" id="clearDataBtn">Clear Saved Data</button>
+            </div>
+            <div class="popup" id="roomPassword" hidden>
+                <button class="popup-cls">Close</button>
+                <h1>Oops!</h1>
+                <hr>
+                <p>This room needs a password to enter.</p>
+                <input type="password" placeholder="Room password" class="popup-input" maxlength="20" id="roomPasswordInput">
+                <button class="popup-input-btn" id="enterRoomPassword">Proceed</button>
+            </div>
+            <div class="popup" id="createRoom" hidden>
+                <button class="popup-cls">Close</button>
+                <h1>Creating Room</h1>
+                <hr>
+                <p>This room doesn't exist. Would you like to create it?</p>
+                <input type="text" placeholder="Room password (OPTIONAL)" class="popup-input" maxlength="20" id="createRoomPasswordInput">
+                <input type="number" placeholder="Max users (OPTIONAL)" class="popup-input" min="1" max="500" id="createRoomMaxUsersInput">
+                <button class="popup-input-btn" id="createRoomBtn">Create</button>
+            </div>
+            <div class="popup" id="roomWarnings" hidden>
+                <button class="popup-cls">Close</button>
+                <h1>Warning!</h1>
+                <hr>
+                <p>
+                    This room might be unsafe:<br>
+                    <ul>
+                        <li id="isRoomMadeByAnon" hidden>Made by anonymous user</li>
+                        <li id="isRoomPasswordless" hidden>Has no password</li>
+                        <li id="roomHasManyUsers" hidden>Has more than 20 users</li>
+                    </ul>
+                </p>
+                <button class="popup-input-btn" id="createRoomBtn">Understand and Enter</button>
+            </div>
+        </section>
+        <section id="login" hidden>
+            <div class="popup">
+                <h1>chatsysv2</h1>
+                <hr>
+                <input type="text" placeholder="Username" class="popup-input" maxlength="20" id="loginUsernameInput">
+                <button class="popup-input-btn" id="loginSubmitBtn">Submit</button>
+                <div class="hr">Or, alternatively...</div>
+                <button class="popup-input-btn" id="anonLoginBtn">Continue as Anonymous</button>
+            </div>
+        </section>
+        <section id="idEntry" hidden>
+            <div class="popup">
+                <h1>chatsysv2</h1>
+                <hr>
+                <p>
+                    Welcome, <span id="welcomeUsernameDisplay">OnlyTwentyCharacters!</span><br>
+                    Start chatting by joining a room, or creating one!
+                </p>
+                <input type="text" placeholder="RoomID Here" class="popup-input" maxlength="20" id="roomIdInput">
+                <button class="popup-input-btn" id="joinCreateRoomBtn">Join/Create</button>
+                <div class="hr">Or, alternatively...</div>
+                <button class="popup-input-btn" id="joinPublic1Btn">Join Public 1 (<span id="userCountPublic1">0</span> Users)</button>
+                <button class="popup-input-btn" id="joinPublic2Btn">Join Public 2 (<span id="userCountPublic2">0</span> Users)</button>
+                <button class="popup-input-btn" id="joinPublic3Btn">Join Public 3 (<span id="userCountPublic3">0</span> Users)</button>
+            </div>
+        </section>
+        <section id="loading" hidden>
+            <div class="popup">
+                <h1>Loading...</h1>
+                <hr>
+                <p id="loadingStatus">Loading the gloob floober... (0/10)</p>
+                <button class="popup-input-btn" id="cancelLoadingBtn">Cancel</button>
+            </div>
+        </section>
+        <section id="room">
+            <div class="leftbar">
+                <h3 id="roomIDDisplay">OnlyTwentyCharacters</h3>
+                <button class="popup-input-btn" id="toggleFavRoomBtn">Favorite</button>
+                <button class="popup-input-btn" id="leaveCurrentRoomBtn">Leave</button>
+                <div class="hr">Users</div>
+                <div id="userList"></div>
+                <hr>
+            </div>
+            <div class="messages"></div>
+            <div class="msgbox">
+                <textarea type="text" placeholder="Type your message here" class="msginput" rows="1" maxlength="400"></textarea>
+                <button class="msgsend"></button>
+            </div>
+            <div class="rightbar">
+                <h2 id="vcHeaderDisplay">Voicechat</h2>
+                <div class="hr">Users</div>
+                <div id="vcUserList"></div>
+                <hr>
+                <div class="vc-controls">
+                    <button class="callcontrol" id="callControlBtn">
+                        <svg id="pickup" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" xmlns="http://w3.org">
+                            <path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2z" />
+                        </svg>
+                        <svg id="hangup" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" xmlns="http://w3.org">
+                            <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z" />
+                        </svg>
+                    </button>
+                    <button class="mutecontrol" id="muteControlBtn">
+                        <svg id="unmute" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" xmlns="http://w3.org">
+                            <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15a.998.998 0 0 0-.98-.85c-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z" />
+                        </svg>
+                        <svg id="mute" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" xmlns="http://w3.org">
+                            <path d="M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <script>
+            const msgbox = document.querySelector('.msgbox'); new ResizeObserver(([entry]) => { document.documentElement.style.setProperty('--msgbox-height', `${entry.borderBoxSize[0].blockSize}px`); }).observe(msgbox);
+        </script>
+
+        <script>
+            addEventListener("DOMContentLoaded", () => { const r = c => { if (!c || c.tagName !== "CANVAS") return; c.width = c.height = 32; c.style.imageRendering = "pixelated"; const x = c.getContext("2d"); x.imageSmoothingEnabled = !1; const n = (c.parentElement?.querySelector(".message-name") || c.nextElementSibling || c.previousElementSibling)?.textContent?.trim() || "default"; let h = 2166136261; for (let i = 0; i < n.length; i++)h = Math.imul(h ^ n.charCodeAt(i), 16777619) >>> 0; let s = h || 1; const rng = () => (s ^= s << 13, s ^= s >>> 17, s ^= s << 5, (s >>>= 0) % 100), hue = h % 360; x.fillStyle = `hsl(${(hue + 180) % 360} 32% 16%)`; x.fillRect(0, 0, 32, 32); for (let y = 0; y < 16; y++)for (let i = 0; i < 8; i++) { const v = rng(), col = v < 42 ? `hsl(${hue} 78% 62%)` : v < 54 ? `hsl(${(hue + 60) % 360} 85% 70%)` : null; if (col) { x.fillStyle = col; x.fillRect(i * 2, y * 2, 2, 2); x.fillRect((15 - i) * 2, y * 2, 2, 2) } } c.dataset.g = 1 }, run = () => document.querySelectorAll("canvas.message-img:not([data-g])").forEach(r); run(); new MutationObserver(run).observe(document.body, { childList: !0, subtree: !0 }) });
+        </script>
+    </body>
+</html>
