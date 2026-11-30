@@ -52,6 +52,7 @@ let speaking = false;
 let loadingTimer = null;
 let pendingRoomName = null;
 const knownRoomMeta = new Map();
+const roomCryptoKeyCache = new Map();
 
 let micStream = null;
 let audioCtx = null;
@@ -288,6 +289,88 @@ function roomSlug(roomName) {
         .slice(0, 32) || "public_1";
 }
 
+function bytesToBase64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) {
+        bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+}
+
+function utf8ToBase64(str) {
+    return bytesToBase64(new TextEncoder().encode(str));
+}
+
+async function getRoomCryptoKey(roomName) {
+    const clean = (roomName || "Public 1").trim();
+    if (roomCryptoKeyCache.has(clean)) {
+        return roomCryptoKeyCache.get(clean);
+    }
+    const b64Room = utf8ToBase64(clean);
+    const enc = new TextEncoder();
+    const hashBuffer = await crypto.subtle.digest("SHA-256", enc.encode(`chatsysv2_room_cipher_${b64Room}`));
+    const aesKey = await crypto.subtle.importKey(
+        "raw",
+        hashBuffer,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+    );
+    const hmacKey = await crypto.subtle.importKey(
+        "raw",
+        hashBuffer,
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+    );
+    const pair = { aesKey, hmacKey };
+    roomCryptoKeyCache.set(clean, pair);
+    return pair;
+}
+
+async function encryptRoomPayload(roomName, payloadObj) {
+    const { aesKey } = await getRoomCryptoKey(roomName);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const plaintext = new TextEncoder().encode(JSON.stringify(payloadObj || {}));
+    const cipherBuf = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv },
+        aesKey,
+        plaintext
+    );
+    return {
+        iv: bytesToBase64(iv),
+        ct: bytesToBase64(new Uint8Array(cipherBuf))
+    };
+}
+
+async function decryptRoomPayload(roomName, encryptedObj) {
+    if (!encryptedObj || typeof encryptedObj.iv !== "string" || typeof encryptedObj.ct !== "string") {
+        return null;
+    }
+    try {
+        const { aesKey } = await getRoomCryptoKey(roomName);
+        const iv = base64ToBytes(encryptedObj.iv);
+        const ct = base64ToBytes(encryptedObj.ct);
+        const plainBuf = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv },
+            aesKey,
+            ct
+        );
+        return JSON.parse(new TextDecoder().decode(plainBuf));
+    } catch {
+        return null;
+    }
+}
+
 function pruneSeenPackets() {
     const now = Date.now();
     for (const [key, ts] of seenPackets.entries()) {
@@ -302,20 +385,12 @@ async function computePacketTag(corePayload) {
         packetId: corePayload.packetId,
         room: corePayload.room,
         senderId: corePayload.senderId,
-        senderName: corePayload.senderName,
         type: corePayload.type,
         ts: corePayload.ts,
-        data: corePayload.data
+        enc: corePayload.enc
     });
-    const enc = new TextEncoder();
-    const keyMaterial = await crypto.subtle.importKey(
-        "raw",
-        enc.encode(`chatsysv2_server_tag_${corePayload.room}`),
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["sign"]
-    );
-    const sigBuffer = await crypto.subtle.sign("HMAC", keyMaterial, enc.encode(canonical));
+    const { hmacKey } = await getRoomCryptoKey(corePayload.room);
+    const sigBuffer = await crypto.subtle.sign("HMAC", hmacKey, new TextEncoder().encode(canonical));
     const bytes = new Uint8Array(sigBuffer);
     let hex = "";
     for (let i = 0; i < bytes.length; i++) {
@@ -325,17 +400,19 @@ async function computePacketTag(corePayload) {
 }
 
 async function createSignedPacket(room, type, data) {
+    const plainPayload = {
+        senderName: getActiveUsername(),
+        ...(data || {}),
+        peerId: activePeer?.id || null
+    };
+    const enc = await encryptRoomPayload(room, plainPayload);
     const core = {
         packetId: `${CLIENT_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         room,
         senderId: CLIENT_ID,
-        senderName: getActiveUsername(),
         type,
         ts: Date.now(),
-        data: {
-            ...(data || {}),
-            peerId: activePeer?.id || null
-        }
+        enc
     };
     const tag = await computePacketTag(core);
     return { ...core, tag };
@@ -343,7 +420,7 @@ async function createSignedPacket(room, type, data) {
 
 async function verifyAndConsumePacket(rawPacket, viaRelay) {
     if (!rawPacket || typeof rawPacket !== "object") return;
-    if (!rawPacket.packetId || !rawPacket.tag || !rawPacket.room || !rawPacket.type) return;
+    if (!rawPacket.packetId || !rawPacket.tag || !rawPacket.room || !rawPacket.type || !rawPacket.enc) return;
 
     const dedupeKey = `${rawPacket.packetId}:${rawPacket.tag}`;
     if (seenPackets.has(dedupeKey)) {
@@ -356,20 +433,29 @@ async function verifyAndConsumePacket(rawPacket, viaRelay) {
         return;
     }
 
+    const decrypted = await decryptRoomPayload(rawPacket.room, rawPacket.enc);
+    if (!decrypted || typeof decrypted !== "object") {
+        return;
+    }
+
     seenPackets.set(dedupeKey, Date.now());
     pruneSeenPackets();
-    lastPacketInfo = `Accepted ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
+    lastPacketInfo = `Accepted encrypted ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
 
-    if (rawPacket.data?.peerId && rawPacket.senderId !== CLIENT_ID) {
-        knownPeerIds.add(rawPacket.data.peerId);
-        connectToKnownPeer(rawPacket.data.peerId);
+    if (decrypted.peerId && rawPacket.senderId !== CLIENT_ID) {
+        knownPeerIds.add(decrypted.peerId);
+        connectToKnownPeer(decrypted.peerId);
     }
 
     if (rawPacket.senderId === CLIENT_ID) {
         return;
     }
 
-    applyIncomingPacket(rawPacket);
+    applyIncomingPacket({
+        ...rawPacket,
+        senderName: decrypted.senderName || "Anonymous",
+        data: decrypted
+    });
 }
 
 function recordPeerPresence(roomName, senderId, senderName, vcState, roomMeta) {
@@ -480,7 +566,8 @@ function applyIncomingPacket(packet) {
                 id: msgId,
                 author: (packet.senderName || "Anonymous").slice(0, 20),
                 text: String(packet.data.text).slice(0, 400),
-                ts: packet.ts || Date.now()
+                ts: packet.ts || Date.now(),
+                sending: false
             });
         }
     } else if (packet.type === "sync_request") {
@@ -489,7 +576,7 @@ function applyIncomingPacket(packet) {
                 vc: getLocalVcPayload(),
                 roomMeta: getRoomMetaPayload(roomName)
             });
-            const recent = roomData.messages.slice(-25);
+            const recent = roomData.messages.filter(m => !m.sending).slice(-25);
             if (recent.length > 0) {
                 broadcastPacket("history_sync", { messages: recent });
             }
@@ -504,7 +591,8 @@ function applyIncomingPacket(packet) {
                     id: m.id,
                     author: String(m.author || "Anonymous").slice(0, 20),
                     text: String(m.text).slice(0, 400),
-                    ts: m.ts || Date.now()
+                    ts: m.ts || Date.now(),
+                    sending: false
                 });
                 added = true;
             }
@@ -533,124 +621,63 @@ function getRoomMetaPayload(roomName) {
     };
 }
 
-function probeRoomExistence(roomName, timeoutMs = 900) {
-    const clean = (roomName || "").trim().slice(0, 20);
-    return new Promise(resolve => {
-        if (!clean) {
-            resolve(false);
-            return;
-        }
-        if (isKnownRoom(clean)) {
-            resolve(true);
-            return;
-        }
-
-        const slug = roomSlug(clean);
-        const tempSources = [];
-        let settled = false;
-
-        const finish = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            tempSources.forEach(fn => {
-                try {
-                    fn();
-                } catch {}
-            });
-            resolve(isKnownRoom(clean));
-        };
-
-        const timer = setTimeout(finish, timeoutMs);
-
-        for (const client of mqttClients.values()) {
-            if (client && client.connected) {
-                const topic = `chatsysv2/rooms/${slug}`;
-                const onMsg = (t, payload) => {
-                    if (t !== topic) return;
-                    try {
-                        const parsed = JSON.parse(payload.toString());
-                        verifyAndConsumePacket(parsed, "mqtt_probe").then(() => {
-                            if (isKnownRoom(clean)) finish();
-                        });
-                    } catch {}
-                };
-                try {
-                    client.subscribe(topic);
-                    client.on("message", onMsg);
-                    tempSources.push(() => {
-                        try {
-                            client.off("message", onMsg);
-                        } catch {}
-                    });
-                } catch {}
-            }
-        }
-
-        for (const srv of NTFY_SERVERS) {
-            try {
-                const es = new EventSource(`${srv.base}/chatsysv2_${slug}/sse`);
-                es.onmessage = event => {
-                    try {
-                        const envelope = JSON.parse(event.data);
-                        if (envelope?.message) {
-                            const packet = JSON.parse(envelope.message);
-                            verifyAndConsumePacket(packet, srv.id).then(() => {
-                                if (isKnownRoom(clean)) finish();
-                            });
-                        }
-                    } catch {}
-                };
-                tempSources.push(() => {
-                    try {
-                        es.close();
-                    } catch {}
-                });
-            } catch {}
-        }
-
-        broadcastPacket("sync_request", {
-            vc: getLocalVcPayload(),
-            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-        }, clean);
-    });
-}
-
-async function broadcastPacket(type, data, targetRoom = state.currentRoom) {
-    if (!targetRoom) return;
-    const packet = await createSignedPacket(targetRoom, type, data);
-    seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
+async function dispatchSignedPacket(packet, targetRoom) {
     const serialized = JSON.stringify(packet);
     const slug = roomSlug(targetRoom);
+    const deliveries = [];
 
     for (const conn of peerConnections.values()) {
         if (conn.open) {
-            try {
-                conn.send(packet);
-            } catch {}
+            deliveries.push(
+                Promise.resolve().then(() => {
+                    conn.send(packet);
+                }).catch(() => {})
+            );
         }
     }
 
     for (const [id, client] of mqttClients.entries()) {
         if (client && client.connected) {
-            try {
-                client.publish(`chatsysv2/rooms/${slug}`, serialized, { qos: 0 });
-                client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
-                transportStatus[id] = "online";
-            } catch {}
+            deliveries.push(
+                new Promise(resolve => {
+                    try {
+                        client.publish(`chatsysv2/rooms/${slug}`, serialized, { qos: 0 }, () => {
+                            transportStatus[id] = "online";
+                            resolve();
+                        });
+                        client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
+                    } catch {
+                        resolve();
+                    }
+                })
+            );
         }
     }
 
     for (const srv of NTFY_SERVERS) {
-        fetch(`${srv.base}/chatsysv2_${slug}`, {
-            method: "POST",
-            body: serialized
-        }).then(res => {
-            if (res.ok) transportStatus[srv.id] = "online";
-        }).catch(() => {
-            transportStatus[srv.id] = "degraded";
-        });
+        deliveries.push(
+            fetch(`${srv.base}/chatsysv2_${slug}`, {
+                method: "POST",
+                body: serialized
+            }).then(res => {
+                if (res.ok) transportStatus[srv.id] = "online";
+            }).catch(() => {
+                transportStatus[srv.id] = "degraded";
+            })
+        );
     }
+
+    if (deliveries.length > 0) {
+        await Promise.allSettled(deliveries);
+    }
+}
+
+async function broadcastPacket(type, data, targetRoom = state.currentRoom) {
+    if (!targetRoom) return null;
+    const packet = await createSignedPacket(targetRoom, type, data);
+    seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
+    await dispatchSignedPacket(packet, targetRoom);
+    return packet;
 }
 
 function setupMqttTransports() {
@@ -925,6 +952,89 @@ function getRoomActiveCount(roomName) {
     return count;
 }
 
+function probeRoomExistence(roomName, timeoutMs = 900) {
+    const clean = (roomName || "").trim().slice(0, 20);
+    return new Promise(resolve => {
+        if (!clean) {
+            resolve(false);
+            return;
+        }
+        if (isKnownRoom(clean)) {
+            resolve(true);
+            return;
+        }
+
+        const slug = roomSlug(clean);
+        const tempSources = [];
+        let settled = false;
+
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            tempSources.forEach(fn => {
+                try {
+                    fn();
+                } catch {}
+            });
+            resolve(isKnownRoom(clean));
+        };
+
+        const timer = setTimeout(finish, timeoutMs);
+
+        for (const client of mqttClients.values()) {
+            if (client && client.connected) {
+                const topic = `chatsysv2/rooms/${slug}`;
+                const onMsg = (t, payload) => {
+                    if (t !== topic) return;
+                    try {
+                        const parsed = JSON.parse(payload.toString());
+                        verifyAndConsumePacket(parsed, "mqtt_probe").then(() => {
+                            if (isKnownRoom(clean)) finish();
+                        });
+                    } catch {}
+                };
+                try {
+                    client.subscribe(topic);
+                    client.on("message", onMsg);
+                    tempSources.push(() => {
+                        try {
+                            client.off("message", onMsg);
+                        } catch {}
+                    });
+                } catch {}
+            }
+        }
+
+        for (const srv of NTFY_SERVERS) {
+            try {
+                const es = new EventSource(`${srv.base}/chatsysv2_${slug}/sse`);
+                es.onmessage = event => {
+                    try {
+                        const envelope = JSON.parse(event.data);
+                        if (envelope?.message) {
+                            const packet = JSON.parse(envelope.message);
+                            verifyAndConsumePacket(packet, srv.id).then(() => {
+                                if (isKnownRoom(clean)) finish();
+                            });
+                        }
+                    } catch {}
+                };
+                tempSources.push(() => {
+                    try {
+                        es.close();
+                    } catch {}
+                });
+            } catch {}
+        }
+
+        broadcastPacket("sync_request", {
+            vc: getLocalVcPayload(),
+            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
+        }, clean);
+    });
+}
+
 function openRoomWarningsIfNeeded(roomName, onProceed) {
     const clean = ensureRoom(roomName);
     const meta = knownRoomMeta.get(clean) || state.rooms[clean] || {};
@@ -1107,6 +1217,7 @@ function renderRoom() {
     roomData.messages.forEach(msg => {
         const wrapper = document.createElement("div");
         wrapper.className = "message";
+        wrapper.dataset.sending = String(Boolean(msg.sending));
 
         const canvas = document.createElement("canvas");
         canvas.className = "message-img";
@@ -1117,6 +1228,7 @@ function renderRoom() {
 
         const contentEl = document.createElement("p");
         contentEl.className = "message-content";
+        contentEl.style.color = msg.sending ? "var(--hr)" : "";
         const lines = String(msg.text).split("\n");
         lines.forEach((line, i) => {
             contentEl.appendChild(document.createTextNode(line));
@@ -1217,48 +1329,37 @@ async function sendCurrentMessage() {
     const roomName = ensureRoom(state.currentRoom);
     const roomData = state.rooms[roomName];
     const cleanText = rawText.slice(0, 400);
-    const packet = await createSignedPacket(roomName, "chat", {
-        text: cleanText,
-        vc: getLocalVcPayload()
-    });
+    const tempId = `${CLIENT_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-    seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
-    lastPacketInfo = `Sent chat [tag ${packet.tag.slice(0, 8)}]`;
-
-    roomData.messages.push({
-        id: packet.packetId,
+    const messageEntry = {
+        id: tempId,
         author: getActiveUsername(),
         text: cleanText,
-        ts: packet.ts
-    });
+        ts: Date.now(),
+        sending: true
+    };
 
+    roomData.messages.push(messageEntry);
     msgInputEl.value = "";
     msgInputEl.style.height = "auto";
     renderRoom();
 
-    const serialized = JSON.stringify(packet);
-    const slug = roomSlug(roomName);
+    const packet = await createSignedPacket(roomName, "chat", {
+        text: cleanText,
+        vc: getLocalVcPayload()
+    });
+    packet.packetId = tempId;
+    packet.tag = await computePacketTag(packet);
 
-    for (const conn of peerConnections.values()) {
-        if (conn.open) {
-            try {
-                conn.send(packet);
-            } catch {}
-        }
-    }
-    for (const client of mqttClients.values()) {
-        if (client && client.connected) {
-            try {
-                client.publish(`chatsysv2/rooms/${slug}`, serialized, { qos: 0 });
-            } catch {}
-        }
-    }
-    for (const srv of NTFY_SERVERS) {
-        fetch(`${srv.base}/chatsysv2_${slug}`, {
-            method: "POST",
-            body: serialized
-        }).catch(() => {});
-    }
+    seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
+    lastPacketInfo = `Encrypting & sending chat [tag ${packet.tag.slice(0, 8)}]`;
+
+    await dispatchSignedPacket(packet, roomName);
+
+    messageEntry.sending = false;
+    messageEntry.ts = packet.ts;
+    lastPacketInfo = `Sent encrypted chat [tag ${packet.tag.slice(0, 8)}]`;
+    renderRoom();
 }
 
 enterRoomPasswordBtn?.addEventListener("click", () => {

@@ -552,6 +552,10 @@ ul, li {
     text-align: left;
 }
 
+.message[data-sending="true"] .message-content, .message[data-sending="true"] .message-name, .message[data-sending="true"] .message-img {
+    opacity: 0.34;
+}
+
 @keyframes flash-red {
     50% {
         color: #ff0000;
