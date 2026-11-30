@@ -59,6 +59,7 @@ let sessionClosing = false;
 
 const knownRoomMeta = new Map();
 const roomCryptoKeyCache = new Map();
+const forceMutedUsers = new Set();
 
 let micStream = null;
 let audioCtx = null;
@@ -157,6 +158,42 @@ const favRoomsDropdown = document.getElementById("favRoomsDropdown");
 function isPublicRoom(roomName) {
     const clean = (roomName || "").trim().slice(0, 20);
     return PUBLIC_ROOMS.includes(clean);
+}
+
+function isUserForceMuted(userId, userName) {
+    if (!userId || userId === CLIENT_ID) return false;
+    if (userName && userName === getActiveUsername()) return false;
+    return forceMutedUsers.has(userId) || (userName ? forceMutedUsers.has(`name:${userName}`) : false);
+}
+
+function toggleForceMuteUser(userId, userName) {
+    if (!userId || userId === CLIENT_ID) return;
+    if (userName && userName === getActiveUsername()) return;
+
+    const currentlyBlocked = isUserForceMuted(userId, userName);
+    if (currentlyBlocked) {
+        forceMutedUsers.delete(userId);
+        if (userName) forceMutedUsers.delete(`name:${userName}`);
+    } else {
+        forceMutedUsers.add(userId);
+        if (userName) forceMutedUsers.add(`name:${userName}`);
+    }
+
+    const nextBlocked = !currentlyBlocked;
+    for (const roomPeers of onlinePeersByRoom.values()) {
+        const peerInfo = roomPeers.get(userId);
+        if (peerInfo) {
+            peerInfo.forceMuted = nextBlocked;
+            if (nextBlocked) {
+                peerInfo.speaking = false;
+            }
+        }
+    }
+
+    if (state.currentRoom) {
+        rebuildRoomParticipants(state.currentRoom);
+    }
+    renderRoom();
 }
 
 function saveState() {
@@ -611,13 +648,14 @@ function recordPeerPresence(roomName, senderId, senderName, vcState, roomMeta) {
     const roomPeers = onlinePeersByRoom.get(roomName);
     const prev = roomPeers.get(senderId);
     const cleanName = (senderName || prev?.name || "Anonymous").slice(0, 20);
+    const blockedLocally = isUserForceMuted(senderId, cleanName);
     roomPeers.set(senderId, {
         name: cleanName,
         lastSeen: Date.now(),
         inCall: vcState ? Boolean(vcState.inCall) : Boolean(prev?.inCall),
         muted: vcState ? Boolean(vcState.muted) : Boolean(prev?.muted),
-        forceMuted: vcState ? Boolean(vcState.forceMuted) : Boolean(prev?.forceMuted),
-        speaking: vcState ? Boolean(vcState.speaking && !vcState.muted && !vcState.forceMuted) : false
+        forceMuted: blockedLocally || (vcState ? Boolean(vcState.forceMuted) : Boolean(prev?.forceMuted)),
+        speaking: blockedLocally ? false : (vcState ? Boolean(vcState.speaking && !vcState.muted && !vcState.forceMuted) : false)
     });
     if (roomMeta && typeof roomMeta === "object") {
         const existingMeta = knownRoomMeta.get(roomName);
@@ -671,8 +709,10 @@ function rebuildRoomParticipants(roomName) {
     if (!sections.room?.hidden && hasLoggedIn && state.currentRoom === clean) {
         userEntries.push({
             id: CLIENT_ID,
+            isLocal: true,
             name: me,
-            isHost: Boolean(activeHostId && activeHostId === CLIENT_ID)
+            isHost: Boolean(activeHostId && activeHostId === CLIENT_ID),
+            forceMuted: false
         });
         if (inCall) {
             const localVc = getLocalVcPayload();
@@ -682,7 +722,7 @@ function rebuildRoomParticipants(roomName) {
                 name: me,
                 speaking: localVc.speaking,
                 muted: localVc.muted,
-                forceMuted: localVc.forceMuted
+                forceMuted: false
             });
         }
     }
@@ -691,19 +731,22 @@ function rebuildRoomParticipants(roomName) {
     if (roomPeers) {
         for (const [peerId, info] of roomPeers.entries()) {
             if (peerId === CLIENT_ID) continue;
+            const blockedLocally = isUserForceMuted(peerId, info.name);
             userEntries.push({
                 id: peerId,
+                isLocal: false,
                 name: info.name,
-                isHost: Boolean(activeHostId && activeHostId === peerId)
+                isHost: Boolean(activeHostId && activeHostId === peerId),
+                forceMuted: blockedLocally || Boolean(info.forceMuted)
             });
             if (info.inCall) {
                 vcList.push({
                     id: peerId,
                     isLocal: false,
                     name: info.name,
-                    speaking: Boolean(info.speaking && !info.muted && !info.forceMuted),
+                    speaking: blockedLocally ? false : Boolean(info.speaking && !info.muted && !info.forceMuted),
                     muted: Boolean(info.muted),
-                    forceMuted: Boolean(info.forceMuted)
+                    forceMuted: blockedLocally || Boolean(info.forceMuted)
                 });
             }
         }
@@ -739,6 +782,7 @@ function applyIncomingPacket(packet) {
         if (!alreadyStored && packet.data?.text) {
             roomData.messages.push({
                 id: msgId,
+                senderId: packet.senderId,
                 author: (packet.senderName || "Anonymous").slice(0, 20),
                 text: String(packet.data.text).slice(0, 400),
                 ts: packet.ts || Date.now(),
@@ -764,6 +808,7 @@ function applyIncomingPacket(packet) {
             if (!roomData.messages.some(existing => existing.id === m.id)) {
                 roomData.messages.push({
                     id: m.id,
+                    senderId: m.senderId || "",
                     author: String(m.author || "Anonymous").slice(0, 20),
                     text: String(m.text).slice(0, 400),
                     ts: m.ts || Date.now(),
@@ -1338,70 +1383,52 @@ function renderRoom() {
     userListEl.innerHTML = "";
     roomData.users.forEach(u => {
         const isObj = typeof u === "object" && u !== null;
+        const userId = isObj ? u.id : null;
+        const isLocal = Boolean(isObj && u.isLocal);
         const label = isObj ? u.name : String(u);
         const isHost = !isPublicRoom(clean) && Boolean(isObj && u.isHost);
+        const blocked = !isLocal && isUserForceMuted(userId, label);
+
         const span = document.createElement("span");
         span.className = "vc-user";
         if (isHost) {
             span.dataset.host = "true";
         }
+        if (blocked) {
+            span.dataset.forceMuted = "true";
+        }
         span.textContent = label;
+        if (!isLocal && userId) {
+            span.addEventListener("click", () => toggleForceMuteUser(userId, label));
+        }
         userListEl.appendChild(span);
     });
 
     vcUserListEl.innerHTML = "";
-    roomData.vcUsers.forEach((vu, idx) => {
+    roomData.vcUsers.forEach(vu => {
+        const blocked = !vu.isLocal && isUserForceMuted(vu.id, vu.name);
         const span = document.createElement("span");
         span.className = "vc-user";
-        span.dataset.speaking = String(Boolean(vu.speaking));
+        span.dataset.speaking = String(blocked ? false : Boolean(vu.speaking));
         span.dataset.muted = String(Boolean(vu.muted));
-        span.dataset.forceMuted = String(Boolean(vu.forceMuted));
+        span.dataset.forceMuted = String(blocked || Boolean(vu.forceMuted));
         span.textContent = vu.name;
-        span.addEventListener("click", () => {
-            const current = roomData.vcUsers[idx];
-            if (!current) return;
-
-            let nextMuted = Boolean(current.muted);
-            let nextForceMuted = Boolean(current.forceMuted);
-            let nextSpeaking = Boolean(current.speaking);
-
-            if (nextForceMuted) {
-                nextForceMuted = false;
-                nextMuted = false;
-            } else if (nextMuted) {
-                nextForceMuted = true;
-                nextSpeaking = false;
-            } else {
-                nextMuted = true;
-                nextSpeaking = false;
-            }
-
-            if (current.isLocal) {
-                muted = nextMuted;
-                forceMuted = nextForceMuted;
-                speaking = nextSpeaking;
-                applyMicTrackMuteState();
-                renderRoom();
-                broadcastPacket("presence", {
-                    vc: getLocalVcPayload(),
-                    roomMeta: getRoomMetaPayload(clean)
-                });
-            } else {
-                const peerMap = onlinePeersByRoom.get(clean);
-                const peerInfo = peerMap?.get(current.id);
-                if (peerInfo) {
-                    peerInfo.muted = nextMuted;
-                    peerInfo.forceMuted = nextForceMuted;
-                    peerInfo.speaking = nextSpeaking;
-                }
-                renderRoom();
-            }
-        });
+        if (!vu.isLocal) {
+            span.addEventListener("click", () => toggleForceMuteUser(vu.id, vu.name));
+        }
         vcUserListEl.appendChild(span);
     });
 
     messagesEl.innerHTML = "";
     roomData.messages.forEach(msg => {
+        if (!msg.system && isUserForceMuted(msg.senderId, msg.author)) {
+            const blockedHr = document.createElement("div");
+            blockedHr.className = "hr";
+            blockedHr.textContent = "Sent by blocked user";
+            messagesEl.appendChild(blockedHr);
+            return;
+        }
+
         const wrapper = document.createElement("div");
         wrapper.className = "message";
         wrapper.dataset.sending = String(Boolean(msg.sending));
@@ -1525,6 +1552,7 @@ async function sendCurrentMessage() {
 
     const messageEntry = {
         id: tempId,
+        senderId: CLIENT_ID,
         author: getActiveUsername(),
         text: cleanText,
         ts: Date.now(),
@@ -1750,6 +1778,7 @@ overlaysSection?.addEventListener("click", e => {
 clearDataBtn?.addEventListener("click", () => {
     stopMicCapture();
     clearHostTimers();
+    forceMutedUsers.clear();
     roomHostId = null;
     inCall = false;
     muted = false;
