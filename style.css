@@ -353,9 +353,10 @@ a.topbar-dropdown-entry:active {
     white-space: nowrap;
 }
 
-#userList {
+#userList, #vcUserList {
     display: flex;
     flex-direction: column;
+    align-items: flex-start;
     text-align: center;
 }
 
