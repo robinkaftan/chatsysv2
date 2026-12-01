@@ -2,6 +2,7 @@ const STORAGE_KEY = "chatsysv2_state_v5";
 const CLIENT_ID = `peer_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
 const SPEAKING_THRESHOLD = 0.025;
 const PUBLIC_ROOMS = ["Public 1", "Public 2", "Public 3"];
+const MAX_IMAGE_DATA_URL_LENGTH = 900000;
 
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
@@ -40,7 +41,7 @@ function loadState() {
                 .filter(r => typeof r === "string" && r.trim())
                 .map(r => r.trim().slice(0, 20));
         }
-    } catch {}
+    } catch { }
     return fresh;
 }
 
@@ -52,15 +53,22 @@ let forceMuted = false;
 let speaking = false;
 let loadingTimer = null;
 let pendingRoomName = null;
+let pendingJoinResolver = null;
 let roomHostId = null;
+let myRoomToken = "";
 let hostFailoverTimer = null;
 let sessionCloseTimer = null;
 let sessionClosing = false;
+let pendingImageDataUrl = "";
+let msgInputBoxEl = null;
+let msgInputBackdropEl = null;
+let pendingImagePreviewEl = null;
 
 const knownRoomMeta = new Map();
 const roomCryptoKeyCache = new Map();
 const blockedMessageUsers = new Set();
 const forceMutedVoiceUsers = new Set();
+const authorizedRoomMembers = new Map();
 
 let micStream = null;
 let audioCtx = null;
@@ -131,14 +139,245 @@ const roomIDDisplay = document.getElementById("roomIDDisplay");
 const userListEl = document.getElementById("userList");
 const vcUserListEl = document.getElementById("vcUserList");
 const messagesEl = document.querySelector(".messages");
+const msgboxEl = document.querySelector(".msgbox");
 const msgInputEl = document.querySelector(".msginput");
 const msgSendBtn = document.querySelector(".msgsend");
+const imgAttachBtn = document.querySelector(".imgattach");
 const callControlBtn = document.getElementById("callControlBtn");
 const muteControlBtn = document.getElementById("muteControlBtn");
 const pickupIcon = document.getElementById("pickup");
 const hangupIcon = document.getElementById("hangup");
 const unmuteIcon = document.getElementById("unmute");
 const muteIcon = document.getElementById("mute");
+
+const imageFileInput = document.createElement("input");
+imageFileInput.type = "file";
+imageFileInput.accept = "image/*";
+imageFileInput.hidden = true;
+document.body.appendChild(imageFileInput);
+
+const voiceCalls = new Map();
+const remoteAudioEls = new Map();
+const pendingIncomingCalls = [];
+
+function getOrCreateRemoteAudio(remotePeerId, senderId = "", senderName = "") {
+    let audioEl = remoteAudioEls.get(remotePeerId);
+    if (!audioEl) {
+        audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        audioEl.playsInline = true;
+        audioEl.dataset.peerId = remotePeerId;
+        document.body.appendChild(audioEl);
+        remoteAudioEls.set(remotePeerId, audioEl);
+    }
+    audioEl.muted = isVoiceForceMuted(senderId, senderName);
+    return audioEl;
+}
+
+function attachVoiceCallHandlers(call) {
+    if (!call || !call.peer) return;
+    const remotePeerId = call.peer;
+    const existing = voiceCalls.get(remotePeerId);
+    if (existing && existing !== call) {
+        try {
+            existing.close();
+        } catch { }
+    }
+    voiceCalls.set(remotePeerId, call);
+
+    call.on("stream", remoteStream => {
+        if (!remoteStream) return;
+        const audioEl = getOrCreateRemoteAudio(remotePeerId);
+        audioEl.srcObject = remoteStream;
+        audioEl.play().catch(() => { });
+    });
+
+    call.on("close", () => {
+        if (voiceCalls.get(remotePeerId) === call) {
+            voiceCalls.delete(remotePeerId);
+        }
+        const audioEl = remoteAudioEls.get(remotePeerId);
+        if (audioEl) {
+            audioEl.srcObject = null;
+            audioEl.remove();
+            remoteAudioEls.delete(remotePeerId);
+        }
+    });
+
+    call.on("error", () => {
+        if (voiceCalls.get(remotePeerId) === call) {
+            voiceCalls.delete(remotePeerId);
+        }
+    });
+}
+
+function callRoomPeer(remotePeerId) {
+    if (!inCall || !micStream || !activePeer || !activePeer.open || !remotePeerId || remotePeerId === activePeer.id) {
+        return;
+    }
+    if (voiceCalls.has(remotePeerId)) return;
+    try {
+        const call = activePeer.call(remotePeerId, micStream, {
+            metadata: {
+                room: state.currentRoom,
+                senderId: CLIENT_ID,
+                senderName: getActiveUsername()
+            }
+        });
+        if (call) {
+            attachVoiceCallHandlers(call);
+        }
+    } catch { }
+}
+
+function answerPendingVoiceCalls() {
+    if (!micStream) return;
+    while (pendingIncomingCalls.length > 0) {
+        const call = pendingIncomingCalls.shift();
+        if (!call) continue;
+        attachVoiceCallHandlers(call);
+        try {
+            call.answer(micStream);
+        } catch { }
+    }
+}
+
+function stopAllVoiceCalls() {
+    while (pendingIncomingCalls.length > 0) {
+        const call = pendingIncomingCalls.shift();
+        try {
+            call?.close();
+        } catch { }
+    }
+    for (const call of voiceCalls.values()) {
+        try {
+            call.close();
+        } catch { }
+    }
+    voiceCalls.clear();
+    for (const audioEl of remoteAudioEls.values()) {
+        audioEl.srcObject = null;
+        audioEl.remove();
+    }
+    remoteAudioEls.clear();
+}
+
+function getAuthorizedMap(roomName) {
+    if (!authorizedRoomMembers.has(roomName)) {
+        authorizedRoomMembers.set(roomName, new Map());
+    }
+    return authorizedRoomMembers.get(roomName);
+}
+
+function issueSessionToken(roomName, senderId) {
+    return `${roomName}:${senderId}:${Math.random().toString(36).slice(2, 12)}:${Date.now().toString(36)}`;
+}
+
+function syncMsgInputHeight() {
+    if (!msgInputEl) return;
+    msgInputEl.style.height = "1.5rem";
+    if (msgInputEl.scrollHeight > msgInputEl.clientHeight) {
+        msgInputEl.style.height = `${Math.min(msgInputEl.scrollHeight, 160)}px`;
+    }
+}
+
+function ensureMsgInputBox() {
+    if (!msgboxEl || !msgInputEl) return null;
+    if (msgInputBoxEl) return msgInputBoxEl;
+    msgInputBoxEl = document.createElement("div");
+    msgInputBoxEl.className = "msginput-box";
+    msgboxEl.insertBefore(msgInputBoxEl, msgInputEl);
+    msgInputBoxEl.appendChild(msgInputEl);
+    return msgInputBoxEl;
+}
+
+function setupInputMentionOverlay() {
+    const box = ensureMsgInputBox();
+    if (!box || !msgInputEl || msgInputBackdropEl) return;
+    msgInputBackdropEl = document.createElement("div");
+    msgInputBackdropEl.className = "msginput-backdrop";
+    msgInputBackdropEl.setAttribute("aria-hidden", "true");
+    box.insertBefore(msgInputBackdropEl, msgInputEl);
+    msgInputEl.classList.add("has-mention-backdrop");
+
+    const syncBackdrop = () => {
+        syncMsgInputHeight();
+        if (!msgInputBackdropEl) return;
+        const knownNames = getKnownUsernamesForRoom(state.currentRoom);
+        renderTextWithMentions(msgInputBackdropEl, msgInputEl.value, knownNames, true);
+        msgInputBackdropEl.style.width = `${msgInputEl.offsetWidth}px`;
+        msgInputBackdropEl.style.height = `${msgInputEl.offsetHeight}px`;
+        msgInputBackdropEl.scrollTop = msgInputEl.scrollTop;
+        msgInputBackdropEl.scrollLeft = msgInputEl.scrollLeft;
+    };
+
+    msgInputEl.addEventListener("input", syncBackdrop);
+    msgInputEl.addEventListener("scroll", () => {
+        if (!msgInputBackdropEl) return;
+        msgInputBackdropEl.scrollTop = msgInputEl.scrollTop;
+        msgInputBackdropEl.scrollLeft = msgInputEl.scrollLeft;
+    });
+    if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(syncBackdrop).observe(msgInputEl);
+    }
+    syncBackdrop();
+}
+
+function updateInputMentionOverlay() {
+    syncMsgInputHeight();
+    if (!msgInputBackdropEl || !msgInputEl) return;
+    const knownNames = getKnownUsernamesForRoom(state.currentRoom);
+    renderTextWithMentions(msgInputBackdropEl, msgInputEl.value, knownNames, true);
+    msgInputBackdropEl.style.width = `${msgInputEl.offsetWidth}px`;
+    msgInputBackdropEl.style.height = `${msgInputEl.offsetHeight}px`;
+    msgInputBackdropEl.scrollTop = msgInputEl.scrollTop;
+    msgInputBackdropEl.scrollLeft = msgInputEl.scrollLeft;
+}
+
+function removePendingImagePreview() {
+    if (pendingImagePreviewEl) {
+        pendingImagePreviewEl.remove();
+        pendingImagePreviewEl = null;
+    }
+}
+
+function renderPendingImagePreview() {
+    const safeImg = sanitizeImageSrc(pendingImageDataUrl);
+    if (!safeImg) {
+        removePendingImagePreview();
+        return;
+    }
+    const box = ensureMsgInputBox();
+    if (!box) return;
+
+    if (!pendingImagePreviewEl) {
+        pendingImagePreviewEl = document.createElement("div");
+        pendingImagePreviewEl.className = "msgbox-image-preview";
+        box.insertBefore(pendingImagePreviewEl, box.firstChild);
+    }
+
+    pendingImagePreviewEl.innerHTML = "";
+
+    const imgEl = document.createElement("img");
+    imgEl.className = "msgbox-preview-img";
+    imgEl.src = safeImg;
+    imgEl.alt = "";
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "msgbox-preview-remove";
+    removeBtn.textContent = "×";
+    removeBtn.setAttribute("aria-label", "Remove attached image");
+    removeBtn.addEventListener("click", () => {
+        pendingImageDataUrl = "";
+        renderPendingImagePreview();
+        updateInputMentionOverlay();
+    });
+
+    pendingImagePreviewEl.appendChild(imgEl);
+    pendingImagePreviewEl.appendChild(removeBtn);
+    updateInputMentionOverlay();
+}
 
 const manageDataBtn = document.getElementById("manageDataBtn");
 const switchRoomBtn = document.getElementById("switchRoomBtn");
@@ -207,6 +446,11 @@ function toggleVoiceForceMuteUser(userId, userName) {
         if (userName) forceMutedVoiceUsers.add(`name:${userName}`);
     }
 
+    for (const [remotePeerId, audioEl] of remoteAudioEls.entries()) {
+        const peerInfo = state.currentRoom ? onlinePeersByRoom.get(state.currentRoom)?.get(remotePeerId) : null;
+        audioEl.muted = isVoiceForceMuted(remotePeerId, peerInfo?.name || "");
+    }
+
     const nextMuted = !currentlyMuted;
     for (const roomPeers of onlinePeersByRoom.values()) {
         if (userId && roomPeers.has(userId)) {
@@ -233,12 +477,138 @@ function toggleVoiceForceMuteUser(userId, userName) {
     renderRoom();
 }
 
+function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function getKnownUsernamesForRoom(roomName) {
+    const names = new Set();
+    const me = getActiveUsername();
+    if (me) names.add(me);
+    const clean = (roomName || "").trim().slice(0, 20);
+    if (clean) {
+        const roomUsers = state.rooms[clean]?.users || [];
+        roomUsers.forEach(u => {
+            const n = typeof u === "object" && u !== null ? u.name : String(u || "");
+            if (n.trim()) names.add(n.trim());
+        });
+        const peerMap = onlinePeersByRoom.get(clean);
+        if (peerMap) {
+            for (const info of peerMap.values()) {
+                if (info?.name) names.add(info.name);
+            }
+        }
+    }
+    return Array.from(names).sort((a, b) => b.length - a.length);
+}
+
+function buildMentionRegex(names) {
+    if (!Array.isArray(names) || names.length === 0) return null;
+    const pattern = names.map(n => escapeRegExp(n)).join("|");
+    return new RegExp(`(^|[^\\w@])@(${pattern})(?=$|[^\\w-])`, "gi");
+}
+
+function messageMentionsUsername(text, targetUsername, knownNames) {
+    if (!text || !targetUsername) return false;
+    const regex = buildMentionRegex(knownNames && knownNames.length ? knownNames : [targetUsername]);
+    if (!regex) return false;
+    const targetLower = targetUsername.toLowerCase();
+    let match;
+    while ((match = regex.exec(String(text))) !== null) {
+        if ((match[2] || "").toLowerCase() === targetLower) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function renderTextWithMentions(container, text, knownNames, trailingNewlineSpacer = false) {
+    container.innerHTML = "";
+    const str = String(text || "");
+    const regex = buildMentionRegex(knownNames);
+    const lines = str.split("\n");
+
+    lines.forEach((line, lineIdx) => {
+        if (!regex) {
+            container.appendChild(document.createTextNode(line));
+        } else {
+            regex.lastIndex = 0;
+            let lastIdx = 0;
+            let match;
+            while ((match = regex.exec(line)) !== null) {
+                const prefix = match[1] || "";
+                const matchedName = match[2] || "";
+                const mentionStart = match.index + prefix.length;
+                if (mentionStart > lastIdx) {
+                    container.appendChild(document.createTextNode(line.slice(lastIdx, mentionStart)));
+                }
+                const mentionSpan = document.createElement("span");
+                mentionSpan.className = "mention";
+                mentionSpan.textContent = `@${matchedName}`;
+                container.appendChild(mentionSpan);
+                lastIdx = mentionStart + 1 + matchedName.length;
+            }
+            if (lastIdx < line.length) {
+                container.appendChild(document.createTextNode(line.slice(lastIdx)));
+            }
+        }
+        if (lineIdx < lines.length - 1) {
+            container.appendChild(document.createElement("br"));
+        }
+    });
+
+    if (trailingNewlineSpacer && str.endsWith("\n")) {
+        container.appendChild(document.createTextNode(" "));
+    }
+}
+
+function sanitizeImageSrc(src) {
+    if (typeof src !== "string") return "";
+    const trimmed = src.trim();
+    if (!trimmed.startsWith("data:image/") || trimmed.length > MAX_IMAGE_DATA_URL_LENGTH) return "";
+    return trimmed;
+}
+
+function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const result = typeof reader.result === "string" ? reader.result : "";
+            const img = new Image();
+            img.onload = () => {
+                const maxSide = 640;
+                let { width, height } = img;
+                if (width > maxSide || height > maxSide) {
+                    const scale = Math.min(maxSide / width, maxSide / height);
+                    width = Math.max(1, Math.round(width * scale));
+                    height = Math.max(1, Math.round(height * scale));
+                }
+                const canvas = document.createElement("canvas");
+                canvas.width = width;
+                canvas.height = height;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) {
+                    resolve(sanitizeImageSrc(result));
+                    return;
+                }
+                ctx.drawImage(img, 0, 0, width, height);
+                const compressed = canvas.toDataURL("image/jpeg", 0.72);
+                resolve(sanitizeImageSrc(compressed) || sanitizeImageSrc(result));
+            };
+            img.onerror = () => resolve(sanitizeImageSrc(result));
+            img.src = result;
+        };
+        reader.onerror = () => reject(new Error("read_error"));
+        reader.readAsDataURL(file);
+    });
+}
+
 function saveState() {
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify({
             favoriteRooms: state.favoriteRooms || []
         }));
-    } catch {}
+    } catch { }
 }
 
 function getLocalVcPayload() {
@@ -257,23 +627,6 @@ function applyMicTrackMuteState() {
     micStream.getAudioTracks().forEach(track => {
         track.enabled = enabled;
     });
-}
-
-function stopMicCapture() {
-    clearInterval(meterTimer);
-    meterTimer = null;
-    if (micStream) {
-        micStream.getTracks().forEach(t => t.stop());
-        micStream = null;
-    }
-    if (audioCtx) {
-        audioCtx.close().catch(() => {});
-        audioCtx = null;
-    }
-    analyserNode = null;
-    meterBuffer = null;
-    speaking = false;
-    lastBroadcastSpeaking = false;
 }
 
 function sampleMicLevel() {
@@ -312,18 +665,22 @@ async function startMicCapture() {
         micStream = await navigator.mediaDevices.getUserMedia({
             audio: {
                 echoCancellation: true,
-                noiseSuppression: true,
+                noiseSuppression: false,
                 autoGainControl: true
             },
             video: false
         });
         applyMicTrackMuteState();
+        answerPendingVoiceCalls();
+        for (const id of knownPeerIds) {
+            callRoomPeer(id);
+        }
 
         const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
         if (!AudioContextCtor) return;
         audioCtx = new AudioContextCtor();
         if (audioCtx.state === "suspended") {
-            await audioCtx.resume().catch(() => {});
+            await audioCtx.resume().catch(() => { });
         }
         const source = audioCtx.createMediaStreamSource(micStream);
         analyserNode = audioCtx.createAnalyser();
@@ -337,6 +694,24 @@ async function startMicCapture() {
         speaking = false;
         renderRoom();
     }
+}
+
+function stopMicCapture() {
+    clearInterval(meterTimer);
+    meterTimer = null;
+    stopAllVoiceCalls();
+    if (micStream) {
+        micStream.getTracks().forEach(t => t.stop());
+        micStream = null;
+    }
+    if (audioCtx) {
+        audioCtx.close().catch(() => { });
+        audioCtx = null;
+    }
+    analyserNode = null;
+    meterBuffer = null;
+    speaking = false;
+    lastBroadcastSpeaking = false;
 }
 
 function showSection(targetName) {
@@ -361,6 +736,11 @@ function closeOverlays() {
         if (p) p.hidden = true;
     });
     pendingRoomName = null;
+    if (pendingJoinResolver) {
+        const resolve = pendingJoinResolver;
+        pendingJoinResolver = null;
+        resolve(false);
+    }
 }
 
 function getActiveUsername() {
@@ -487,6 +867,7 @@ async function computePacketTag(corePayload) {
 async function createSignedPacket(room, type, data) {
     const plainPayload = {
         senderName: getActiveUsername(),
+        roomToken: room === state.currentRoom ? myRoomToken : "",
         ...(data || {}),
         peerId: activePeer?.id || null
     };
@@ -506,7 +887,7 @@ async function createSignedPacket(room, type, data) {
 function isPeerActiveInRoom(roomName, peerId) {
     if (!roomName || !peerId) return false;
     if (peerId === CLIENT_ID) {
-        return !sections.room?.hidden && hasLoggedIn && state.currentRoom === roomName;
+        return !sections.room?.hidden && hasLoggedIn && state.currentRoom === roomName && Boolean(myRoomToken);
     }
     return Boolean(onlinePeersByRoom.get(roomName)?.has(peerId));
 }
@@ -524,7 +905,7 @@ function getCurrentRoomHostId(roomName) {
         return roomHostId;
     }
     const candidates = [];
-    if (!sections.room?.hidden && hasLoggedIn && state.currentRoom === clean) {
+    if (!sections.room?.hidden && hasLoggedIn && state.currentRoom === clean && myRoomToken) {
         candidates.push(CLIENT_ID);
     }
     const roomPeers = onlinePeersByRoom.get(clean);
@@ -620,13 +1001,14 @@ function handleRoomHostDeparture(roomName, departedPeerId) {
 function removePeerFromRoom(roomName, senderId, remotePeerId = null) {
     const clean = ensureRoom(roomName);
     onlinePeersByRoom.get(clean)?.delete(senderId);
+    getAuthorizedMap(clean).delete(senderId);
 
     if (remotePeerId && peerConnections.has(remotePeerId)) {
         const conn = peerConnections.get(remotePeerId);
         peerConnections.delete(remotePeerId);
         try {
             conn.close();
-        } catch {}
+        } catch { }
     }
 
     rebuildRoomParticipants(clean);
@@ -638,9 +1020,76 @@ function removePeerFromRoom(roomName, senderId, remotePeerId = null) {
     handleRoomHostDeparture(clean, senderId);
 }
 
+function isSenderAuthorizedInRoom(roomName, senderId, token) {
+    if (!roomName || !senderId) return false;
+    if (isPublicRoom(roomName)) return true;
+    if (getCurrentRoomHostId(roomName) === senderId) return true;
+    const authMap = getAuthorizedMap(roomName);
+    const expected = authMap.get(senderId);
+    return Boolean(expected && token && expected === token);
+}
+
+async function handleHostJoinRequest(packet, decrypted) {
+    const roomName = ensureRoom(packet.room);
+    if (isPublicRoom(roomName)) return;
+    const hostId = getCurrentRoomHostId(roomName);
+    if (hostId !== CLIENT_ID) return;
+
+    const roomData = state.rooms[roomName];
+    const meta = knownRoomMeta.get(roomName) || roomData;
+    const requiredPassword = meta.password || roomData.password || "";
+    const maxUsers = Number(meta.maxUsers || roomData.maxUsers) || 0;
+    const suppliedPassword = String(decrypted.password || "");
+
+    const currentCount = getRoomActiveCount(roomName);
+    const alreadyAuthorized = getAuthorizedMap(roomName).has(packet.senderId);
+
+    if (requiredPassword && suppliedPassword !== requiredPassword) {
+        await broadcastPacket("join_deny", {
+            targetId: packet.senderId,
+            reason: "bad_password"
+        }, roomName);
+        return;
+    }
+
+    if (!alreadyAuthorized && maxUsers > 0 && currentCount >= maxUsers) {
+        await broadcastPacket("join_deny", {
+            targetId: packet.senderId,
+            reason: "room_full"
+        }, roomName);
+        return;
+    }
+
+    const token = issueSessionToken(roomName, packet.senderId);
+    getAuthorizedMap(roomName).set(packet.senderId, token);
+    recordPeerPresence(roomName, packet.senderId, decrypted.senderName, decrypted.vc, {
+        hasPassword: Boolean(requiredPassword),
+        maxUsers,
+        creatorAnon: Boolean(meta.creatorAnon)
+    });
+
+    await broadcastPacket("join_grant", {
+        targetId: packet.senderId,
+        roomToken: token,
+        hasPassword: Boolean(requiredPassword),
+        maxUsers,
+        creatorAnon: Boolean(meta.creatorAnon)
+    }, roomName);
+
+    rebuildRoomParticipants(roomName);
+    syncPublicCounts();
+    renderTopbar();
+    if (state.currentRoom === roomName) {
+        renderRoom();
+    }
+}
+
 async function verifyAndConsumePacket(rawPacket, viaRelay) {
     if (!rawPacket || typeof rawPacket !== "object") return;
     if (!rawPacket.packetId || !rawPacket.tag || !rawPacket.room || !rawPacket.type || !rawPacket.enc) return;
+
+    const cleanRoom = String(rawPacket.room || "").trim().slice(0, 20);
+    if (!cleanRoom) return;
 
     const dedupeKey = `${rawPacket.packetId}:${rawPacket.tag}`;
     if (seenPackets.has(dedupeKey)) {
@@ -648,12 +1097,12 @@ async function verifyAndConsumePacket(rawPacket, viaRelay) {
         return;
     }
 
-    const expectedTag = await computePacketTag(rawPacket);
+    const expectedTag = await computePacketTag({ ...rawPacket, room: cleanRoom });
     if (expectedTag !== rawPacket.tag) {
         return;
     }
 
-    const decrypted = await decryptRoomPayload(rawPacket.room, rawPacket.enc);
+    const decrypted = await decryptRoomPayload(cleanRoom, rawPacket.enc);
     if (!decrypted || typeof decrypted !== "object") {
         return;
     }
@@ -662,17 +1111,63 @@ async function verifyAndConsumePacket(rawPacket, viaRelay) {
     pruneSeenPackets();
     lastPacketInfo = `Accepted encrypted ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
 
-    if (decrypted.peerId && rawPacket.senderId !== CLIENT_ID && rawPacket.type !== "leave") {
-        knownPeerIds.add(decrypted.peerId);
-        connectToKnownPeer(decrypted.peerId);
-    }
-
     if (rawPacket.senderId === CLIENT_ID) {
         return;
     }
 
+    if (rawPacket.type === "join_request") {
+        await handleHostJoinRequest({ ...rawPacket, room: cleanRoom }, decrypted);
+        return;
+    }
+
+    if (rawPacket.type === "join_grant") {
+        if (decrypted.targetId === CLIENT_ID && pendingRoomName === cleanRoom) {
+            myRoomToken = String(decrypted.roomToken || "");
+            knownRoomMeta.set(cleanRoom, {
+                hasPassword: Boolean(decrypted.hasPassword),
+                maxUsers: Number(decrypted.maxUsers) || 0,
+                creatorAnon: Boolean(decrypted.creatorAnon),
+                updatedAt: Date.now()
+            });
+            if (pendingJoinResolver) {
+                const res = pendingJoinResolver;
+                pendingJoinResolver = null;
+                res(Boolean(myRoomToken));
+            }
+        }
+        return;
+    }
+
+    if (rawPacket.type === "join_deny") {
+        if (decrypted.targetId === CLIENT_ID && pendingRoomName === cleanRoom) {
+            myRoomToken = "";
+            if (pendingJoinResolver) {
+                const res = pendingJoinResolver;
+                pendingJoinResolver = null;
+                res(false);
+            }
+        }
+        return;
+    }
+
+    if (rawPacket.type !== "leave" && !isPublicRoom(cleanRoom)) {
+        if (!isSenderAuthorizedInRoom(cleanRoom, rawPacket.senderId, decrypted.roomToken)) {
+            return;
+        }
+    }
+
+    if (decrypted.peerId && rawPacket.type !== "leave") {
+        knownPeerIds.add(decrypted.peerId);
+        connectToKnownPeer(decrypted.peerId);
+    }
+
+    if (inCall && micStream && decrypted.vc?.inCall) {
+        callRoomPeer(decrypted.peerId);
+    }
+
     applyIncomingPacket({
         ...rawPacket,
+        room: cleanRoom,
         senderName: decrypted.senderName || "Anonymous",
         data: decrypted
     });
@@ -697,7 +1192,7 @@ function recordPeerPresence(roomName, senderId, senderName, vcState, roomMeta) {
     if (roomMeta && typeof roomMeta === "object") {
         const existingMeta = knownRoomMeta.get(roomName);
         knownRoomMeta.set(roomName, {
-            password: typeof roomMeta.password === "string" ? roomMeta.password : (existingMeta?.password || ""),
+            hasPassword: typeof roomMeta.hasPassword === "boolean" ? roomMeta.hasPassword : Boolean(existingMeta?.hasPassword || state.rooms[roomName]?.password),
             maxUsers: Number.isFinite(Number(roomMeta.maxUsers)) && Number(roomMeta.maxUsers) > 0 ? Math.floor(Number(roomMeta.maxUsers)) : (existingMeta?.maxUsers || 0),
             creatorAnon: typeof roomMeta.creatorAnon === "boolean" ? roomMeta.creatorAnon : (existingMeta?.creatorAnon ?? (cleanName === "Anonymous")),
             updatedAt: Date.now()
@@ -714,6 +1209,7 @@ function pruneStalePeers() {
         for (const [peerId, info] of roomPeers.entries()) {
             if (now - info.lastSeen > 18000) {
                 roomPeers.delete(peerId);
+                getAuthorizedMap(roomName).delete(peerId);
                 if (!isPublicRoom(roomName) && state.currentRoom === roomName && peerId === roomHostId) {
                     departedHosts.push({ roomName, peerId });
                 }
@@ -817,38 +1313,45 @@ function applyIncomingPacket(packet) {
     if (packet.type === "chat") {
         const msgId = packet.packetId;
         const alreadyStored = roomData.messages.some(m => m.id === msgId);
-        if (!alreadyStored && packet.data?.text) {
+        const imgSrc = sanitizeImageSrc(packet.data?.image);
+        const textVal = String(packet.data?.text || "").slice(0, 400);
+        if (!alreadyStored && (textVal.trim() || imgSrc)) {
             roomData.messages.push({
                 id: msgId,
                 senderId: packet.senderId,
                 author: (packet.senderName || "Anonymous").slice(0, 20),
-                text: String(packet.data.text).slice(0, 400),
+                text: textVal,
+                image: imgSrc,
                 ts: packet.ts || Date.now(),
                 sending: false
             });
         }
     } else if (packet.type === "sync_request") {
-        if (!sections.room?.hidden && state.currentRoom === roomName) {
+        if (!sections.room?.hidden && state.currentRoom === roomName && (isPublicRoom(roomName) || myRoomToken || getCurrentRoomHostId(roomName) === CLIENT_ID)) {
             broadcastPacket("presence", {
                 vc: getLocalVcPayload(),
                 roomMeta: getRoomMetaPayload(roomName)
-            });
+            }, roomName);
             const recent = roomData.messages.filter(m => !m.sending && !m.system).slice(-25);
             if (recent.length > 0) {
-                broadcastPacket("history_sync", { messages: recent });
+                broadcastPacket("history_sync", { messages: recent }, roomName);
             }
         }
     } else if (packet.type === "history_sync") {
         const incoming = Array.isArray(packet.data?.messages) ? packet.data.messages : [];
         let added = false;
         incoming.forEach(m => {
-            if (!m?.id || !m?.text) return;
+            if (!m?.id) return;
+            const imgSrc = sanitizeImageSrc(m.image);
+            const textVal = String(m.text || "").slice(0, 400);
+            if (!textVal.trim() && !imgSrc) return;
             if (!roomData.messages.some(existing => existing.id === m.id)) {
                 roomData.messages.push({
                     id: m.id,
                     senderId: m.senderId || "",
                     author: String(m.author || "Anonymous").slice(0, 20),
-                    text: String(m.text).slice(0, 400),
+                    text: textVal,
+                    image: imgSrc,
                     ts: m.ts || Date.now(),
                     sending: false
                 });
@@ -873,15 +1376,19 @@ function getRoomMetaPayload(roomName) {
     const r = state.rooms[clean];
     const remoteMeta = knownRoomMeta.get(clean);
     return {
-        password: r.password || remoteMeta?.password || "",
+        hasPassword: Boolean(r.password || remoteMeta?.hasPassword),
         maxUsers: r.maxUsers || remoteMeta?.maxUsers || 0,
         creatorAnon: typeof r.creatorAnon === "boolean" ? r.creatorAnon : Boolean(remoteMeta?.creatorAnon)
     };
 }
 
 async function dispatchSignedPacket(packet, targetRoom) {
+    const cleanTarget = (targetRoom || "").trim().slice(0, 20);
+    if (!cleanTarget || cleanTarget !== packet.room) return;
+    if (cleanTarget !== state.currentRoom && packet.type !== "leave") return;
+
     const serialized = JSON.stringify(packet);
-    const slug = roomSlug(targetRoom);
+    const slug = roomSlug(cleanTarget);
     const deliveries = [];
 
     for (const conn of peerConnections.values()) {
@@ -889,7 +1396,7 @@ async function dispatchSignedPacket(packet, targetRoom) {
             deliveries.push(
                 Promise.resolve().then(() => {
                     conn.send(packet);
-                }).catch(() => {})
+                }).catch(() => { })
             );
         }
     }
@@ -903,7 +1410,6 @@ async function dispatchSignedPacket(packet, targetRoom) {
                             transportStatus[id] = "online";
                             resolve();
                         });
-                        client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
                     } catch {
                         resolve();
                     }
@@ -931,10 +1437,14 @@ async function dispatchSignedPacket(packet, targetRoom) {
 }
 
 async function broadcastPacket(type, data, targetRoom = state.currentRoom) {
-    if (!targetRoom) return null;
-    const packet = await createSignedPacket(targetRoom, type, data);
+    const cleanTarget = (targetRoom || "").trim().slice(0, 20);
+    if (!cleanTarget) return null;
+    if (type === "chat" && !isPublicRoom(cleanTarget) && !myRoomToken && getCurrentRoomHostId(cleanTarget) !== CLIENT_ID) {
+        return null;
+    }
+    const packet = await createSignedPacket(cleanTarget, type, data);
     seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
-    await dispatchSignedPacket(packet, targetRoom);
+    await dispatchSignedPacket(packet, cleanTarget);
     return packet;
 }
 
@@ -951,7 +1461,6 @@ function setupMqttTransports() {
 
             client.on("connect", () => {
                 transportStatus[broker.id] = "online";
-                client.subscribe("chatsysv2/global/presence");
                 if (state.currentRoom) {
                     client.subscribe(`chatsysv2/rooms/${roomSlug(state.currentRoom)}`);
                 }
@@ -966,11 +1475,12 @@ function setupMqttTransports() {
                 transportStatus[broker.id] = "error";
             });
 
-            client.on("message", (_topic, payload) => {
+            client.on("message", (topic, payload) => {
+                if (!state.currentRoom || topic !== `chatsysv2/rooms/${roomSlug(state.currentRoom)}`) return;
                 try {
                     const parsed = JSON.parse(payload.toString());
                     verifyAndConsumePacket(parsed, broker.id);
-                } catch {}
+                } catch { }
             });
 
             mqttClients.set(broker.id, client);
@@ -985,7 +1495,7 @@ function closeNtfyStreams() {
         const es = ntfyStreams.pop();
         try {
             es.close();
-        } catch {}
+        } catch { }
     }
 }
 
@@ -1008,7 +1518,7 @@ function setupNtfyStreams(roomName) {
                         const packet = JSON.parse(envelope.message);
                         verifyAndConsumePacket(packet, srv.id);
                     }
-                } catch {}
+                } catch { }
             };
             es.onerror = () => {
                 transportStatus[srv.id] = "reconnecting";
@@ -1026,10 +1536,12 @@ function bindPeerConnection(conn) {
 
     conn.on("open", () => {
         transportStatus.peerjs = "online";
-        broadcastPacket("presence", {
-            vc: getLocalVcPayload(),
-            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-        });
+        if (state.currentRoom) {
+            broadcastPacket("presence", {
+                vc: getLocalVcPayload(),
+                roomMeta: getRoomMetaPayload(state.currentRoom)
+            }, state.currentRoom);
+        }
     });
 
     conn.on("data", data => {
@@ -1052,14 +1564,14 @@ function connectToKnownPeer(remotePeerId) {
     try {
         const conn = activePeer.connect(remotePeerId, { reliable: true });
         bindPeerConnection(conn);
-    } catch {}
+    } catch { }
 }
 
 function destroyPeerInstance() {
     if (activePeer) {
         try {
             activePeer.destroy();
-        } catch {}
+        } catch { }
         activePeer = null;
     }
     peerConnections.clear();
@@ -1077,15 +1589,34 @@ function createPeerInstance(desiredId = null) {
         for (const id of knownPeerIds) {
             connectToKnownPeer(id);
         }
-        broadcastPacket("presence", {
-            vc: getLocalVcPayload(),
-            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-        });
+        if (state.currentRoom) {
+            broadcastPacket("presence", {
+                vc: getLocalVcPayload(),
+                roomMeta: getRoomMetaPayload(state.currentRoom)
+            }, state.currentRoom);
+        }
         refreshOverlayInfo();
     });
 
     peer.on("connection", conn => {
         bindPeerConnection(conn);
+    });
+
+    peer.on("call", call => {
+        if (!inCall || !state.currentRoom) {
+            try {
+                call.close();
+            } catch { }
+            return;
+        }
+        if (!micStream) {
+            pendingIncomingCalls.push(call);
+            return;
+        }
+        attachVoiceCallHandlers(call);
+        try {
+            call.answer(micStream);
+        } catch { }
     });
 
     peer.on("error", err => {
@@ -1123,6 +1654,9 @@ function leaveCurrentRoom(skipBroadcast = false) {
     const roomName = state.currentRoom;
     clearHostTimers();
     roomHostId = null;
+    myRoomToken = "";
+    pendingImageDataUrl = "";
+    renderPendingImagePreview();
 
     if (roomName) {
         const slug = roomSlug(roomName);
@@ -1136,7 +1670,7 @@ function leaveCurrentRoom(skipBroadcast = false) {
             if (client && client.connected) {
                 try {
                     client.unsubscribe(`chatsysv2/rooms/${slug}`);
-                } catch {}
+                } catch { }
             }
         }
     }
@@ -1216,94 +1750,11 @@ function getRoomActiveCount(roomName) {
     return count;
 }
 
-function probeRoomExistence(roomName, timeoutMs = 900) {
-    const clean = (roomName || "").trim().slice(0, 20);
-    return new Promise(resolve => {
-        if (!clean) {
-            resolve(false);
-            return;
-        }
-        if (isKnownRoom(clean)) {
-            resolve(true);
-            return;
-        }
-
-        const slug = roomSlug(clean);
-        const tempSources = [];
-        let settled = false;
-
-        const finish = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            tempSources.forEach(fn => {
-                try {
-                    fn();
-                } catch {}
-            });
-            resolve(isKnownRoom(clean));
-        };
-
-        const timer = setTimeout(finish, timeoutMs);
-
-        for (const client of mqttClients.values()) {
-            if (client && client.connected) {
-                const topic = `chatsysv2/rooms/${slug}`;
-                const onMsg = (t, payload) => {
-                    if (t !== topic) return;
-                    try {
-                        const parsed = JSON.parse(payload.toString());
-                        verifyAndConsumePacket(parsed, "mqtt_probe").then(() => {
-                            if (isKnownRoom(clean)) finish();
-                        });
-                    } catch {}
-                };
-                try {
-                    client.subscribe(topic);
-                    client.on("message", onMsg);
-                    tempSources.push(() => {
-                        try {
-                            client.off("message", onMsg);
-                        } catch {}
-                    });
-                } catch {}
-            }
-        }
-
-        for (const srv of NTFY_SERVERS) {
-            try {
-                const es = new EventSource(`${srv.base}/chatsysv2_${slug}/sse`);
-                es.onmessage = event => {
-                    try {
-                        const envelope = JSON.parse(event.data);
-                        if (envelope?.message) {
-                            const packet = JSON.parse(envelope.message);
-                            verifyAndConsumePacket(packet, srv.id).then(() => {
-                                if (isKnownRoom(clean)) finish();
-                            });
-                        }
-                    } catch {}
-                };
-                tempSources.push(() => {
-                    try {
-                        es.close();
-                    } catch {}
-                });
-            } catch {}
-        }
-
-        broadcastPacket("sync_request", {
-            vc: getLocalVcPayload(),
-            roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-        }, clean);
-    });
-}
-
 function openRoomWarningsIfNeeded(roomName, onProceed) {
     const clean = ensureRoom(roomName);
     const meta = knownRoomMeta.get(clean) || state.rooms[clean] || {};
     const isAnon = Boolean(meta.creatorAnon);
-    const isPasswordless = !(meta.password || "");
+    const isPasswordless = !Boolean(meta.hasPassword || meta.password);
     const hasManyUsers = getRoomActiveCount(clean) > 20;
 
     if (!roomWarningsPopup || (!isAnon && !isPasswordless && !hasManyUsers)) {
@@ -1319,6 +1770,106 @@ function openRoomWarningsIfNeeded(roomName, onProceed) {
     openOverlay(roomWarningsPopup);
 }
 
+function submitHostJoinHandshake(roomName, suppliedPassword = "") {
+    const clean = ensureRoom(roomName);
+    if (isPublicRoom(clean)) {
+        myRoomToken = issueSessionToken(clean, CLIENT_ID);
+        return Promise.resolve(true);
+    }
+
+    return new Promise(resolve => {
+        pendingRoomName = clean;
+        pendingJoinResolver = resolve;
+
+        const slug = roomSlug(clean);
+        const tempCleanups = [];
+        let settled = false;
+
+        const finish = allowed => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            tempCleanups.forEach(fn => {
+                try {
+                    fn();
+                } catch { }
+            });
+            if (pendingJoinResolver === resolve) {
+                pendingJoinResolver = null;
+            }
+            resolve(Boolean(allowed));
+        };
+
+        const timer = setTimeout(() => {
+            if (!isRoomOccupiedRemotely(clean)) {
+                myRoomToken = issueSessionToken(clean, CLIENT_ID);
+                getAuthorizedMap(clean).set(CLIENT_ID, myRoomToken);
+                finish(true);
+                return;
+            }
+            finish(false);
+        }, 1600);
+
+        const wrappedResolve = allowed => {
+            finish(allowed);
+        };
+        pendingJoinResolver = wrappedResolve;
+
+        for (const [id, client] of mqttClients.entries()) {
+            if (client && client.connected) {
+                const topic = `chatsysv2/rooms/${slug}`;
+                const onMsg = (t, payload) => {
+                    if (t !== topic) return;
+                    try {
+                        const parsed = JSON.parse(payload.toString());
+                        verifyAndConsumePacket(parsed, id);
+                    } catch { }
+                };
+                try {
+                    client.subscribe(topic);
+                    client.on("message", onMsg);
+                    tempCleanups.push(() => {
+                        try {
+                            client.off("message", onMsg);
+                        } catch { }
+                    });
+                } catch { }
+            }
+        }
+
+        const esList = [];
+        for (const srv of NTFY_SERVERS) {
+            try {
+                const es = new EventSource(`${srv.base}/chatsysv2_${slug}/sse`);
+                es.onmessage = event => {
+                    try {
+                        const envelope = JSON.parse(event.data);
+                        if (envelope?.message) {
+                            const packet = JSON.parse(envelope.message);
+                            verifyAndConsumePacket(packet, srv.id);
+                        }
+                    } catch { }
+                };
+                esList.push(es);
+            } catch { }
+        }
+        tempCleanups.push(() => {
+            esList.forEach(es => {
+                try {
+                    es.close();
+                } catch { }
+            });
+        });
+
+        createSignedPacket(clean, "join_request", {
+            password: suppliedPassword,
+            vc: getLocalVcPayload()
+        }).then(packet => {
+            dispatchSignedPacket(packet, clean);
+        }).catch(() => finish(false));
+    });
+}
+
 async function requestJoinRoom(roomName) {
     const clean = (roomName || "").trim().slice(0, 20);
     if (!clean) {
@@ -1326,12 +1877,8 @@ async function requestJoinRoom(roomName) {
         return;
     }
 
-    const exists = await probeRoomExistence(clean);
-    if (!exists) {
-        pendingRoomName = clean;
-        if (createRoomPasswordInput) createRoomPasswordInput.value = "";
-        if (createRoomMaxUsersInput) createRoomMaxUsersInput.value = "";
-        openOverlay(createRoomPopup);
+    if (isPublicRoom(clean)) {
+        openRoomWarningsIfNeeded(clean, () => startLoadingIntoRoom(clean));
         return;
     }
 
@@ -1341,14 +1888,23 @@ async function requestJoinRoom(roomName) {
         return;
     }
 
-    const requiredPassword = meta.password || "";
-    if (requiredPassword) {
+    if (meta.hasPassword || meta.password) {
         pendingRoomName = clean;
         if (roomPasswordInput) roomPasswordInput.value = "";
         openOverlay(roomPasswordPopup);
         return;
     }
 
+    if (!isKnownRoom(clean)) {
+        pendingRoomName = clean;
+        if (createRoomPasswordInput) createRoomPasswordInput.value = "";
+        if (createRoomMaxUsersInput) createRoomMaxUsersInput.value = "";
+        openOverlay(createRoomPopup);
+        return;
+    }
+
+    const granted = await submitHostJoinHandshake(clean, "");
+    if (!granted) return;
     openRoomWarningsIfNeeded(clean, () => startLoadingIntoRoom(clean));
 }
 
@@ -1402,6 +1958,7 @@ function renderRoom() {
         vcUserListEl.innerHTML = "";
         messagesEl.innerHTML = "";
         if (toggleFavRoomBtn) toggleFavRoomBtn.textContent = "Favorite";
+        updateInputMentionOverlay();
         updateCallButtonUI();
         return;
     }
@@ -1410,6 +1967,8 @@ function renderRoom() {
     state.currentRoom = clean;
     rebuildRoomParticipants(clean);
     const roomData = state.rooms[clean];
+    const knownNames = getKnownUsernamesForRoom(clean);
+    const me = getActiveUsername();
 
     roomIDDisplay.textContent = clean;
 
@@ -1471,6 +2030,10 @@ function renderRoom() {
         wrapper.className = "message";
         wrapper.dataset.sending = String(Boolean(msg.sending));
 
+        if (!msg.system && hasLoggedIn && messageMentionsUsername(msg.text, me, knownNames)) {
+            wrapper.classList.add("important");
+        }
+
         const canvas = document.createElement("canvas");
         canvas.className = "message-img";
 
@@ -1481,21 +2044,26 @@ function renderRoom() {
         const contentEl = document.createElement("p");
         contentEl.className = "message-content";
         contentEl.style.color = msg.sending ? "var(--hr)" : "";
-        const lines = String(msg.text).split("\n");
-        lines.forEach((line, i) => {
-            contentEl.appendChild(document.createTextNode(line));
-            if (i < lines.length - 1) {
-                contentEl.appendChild(document.createElement("br"));
-            }
-        });
+        renderTextWithMentions(contentEl, msg.text, knownNames, false);
 
         wrapper.appendChild(canvas);
         wrapper.appendChild(authorEl);
         wrapper.appendChild(contentEl);
+
+        const safeImg = sanitizeImageSrc(msg.image);
+        if (safeImg) {
+            const imgEl = document.createElement("img");
+            imgEl.className = "message-content-img";
+            imgEl.src = safeImg;
+            imgEl.alt = "";
+            wrapper.appendChild(imgEl);
+        }
+
         messagesEl.appendChild(wrapper);
     });
 
     messagesEl.scrollTop = messagesEl.scrollHeight;
+    updateInputMentionOverlay();
     updateCallButtonUI();
 }
 
@@ -1545,12 +2113,17 @@ function setUsernameAndProceed(newName, nextSection = "idEntry") {
         broadcastPacket("presence", {
             vc: getLocalVcPayload(),
             roomMeta: getRoomMetaPayload(state.currentRoom)
-        });
+        }, state.currentRoom);
     }
 }
 
 function startLoadingIntoRoom(roomName) {
     const target = ensureRoom(roomName);
+    if (!myRoomToken) {
+        myRoomToken = issueSessionToken(target, CLIENT_ID);
+    }
+    getAuthorizedMap(target).set(CLIENT_ID, myRoomToken);
+
     clearInterval(loadingTimer);
     clearHostTimers();
     showSection("loading");
@@ -1579,9 +2152,11 @@ async function sendCurrentMessage() {
     if (sessionClosing) return;
     const rawText = msgInputEl.value;
     const trimmed = rawText.trim();
-    if (!trimmed || !state.currentRoom) return;
+    const imgSrc = sanitizeImageSrc(pendingImageDataUrl);
+    if ((!trimmed && !imgSrc) || !state.currentRoom) return;
 
     const roomName = ensureRoom(state.currentRoom);
+    if (!isPublicRoom(roomName) && !myRoomToken && getCurrentRoomHostId(roomName) !== CLIENT_ID) return;
     if (!isPublicRoom(roomName) && !getCurrentRoomHostId(roomName)) return;
 
     const roomData = state.rooms[roomName];
@@ -1593,17 +2168,21 @@ async function sendCurrentMessage() {
         senderId: CLIENT_ID,
         author: getActiveUsername(),
         text: cleanText,
+        image: imgSrc,
         ts: Date.now(),
         sending: true
     };
 
     roomData.messages.push(messageEntry);
     msgInputEl.value = "";
-    msgInputEl.style.height = "auto";
+    pendingImageDataUrl = "";
+    renderPendingImagePreview();
+    updateInputMentionOverlay();
     renderRoom();
 
     const packet = await createSignedPacket(roomName, "chat", {
         text: cleanText,
+        image: imgSrc,
         vc: getLocalVcPayload()
     });
     packet.packetId = tempId;
@@ -1620,17 +2199,35 @@ async function sendCurrentMessage() {
     renderRoom();
 }
 
-enterRoomPasswordBtn?.addEventListener("click", () => {
+imgAttachBtn?.addEventListener("click", () => {
+    imageFileInput.value = "";
+    imageFileInput.click();
+});
+
+imageFileInput.addEventListener("change", async () => {
+    const file = imageFileInput.files?.[0];
+    if (!file) return;
+    try {
+        const dataUrl = await fileToDataUrl(file);
+        if (dataUrl) {
+            pendingImageDataUrl = dataUrl;
+            renderPendingImagePreview();
+            msgInputEl?.focus();
+        }
+    } catch { }
+});
+
+enterRoomPasswordBtn?.addEventListener("click", async () => {
     const target = pendingRoomName;
     if (!target) {
         closeOverlays();
         return;
     }
-    const meta = knownRoomMeta.get(target) || state.rooms[target] || {};
-    const expected = meta.password || "";
     const entered = (roomPasswordInput?.value || "").trim();
-    if (expected && entered !== expected) {
-        if (roomPasswordInput) roomPasswordInput.value = "";
+    if (roomPasswordInput) roomPasswordInput.value = "";
+
+    const granted = await submitHostJoinHandshake(target, entered);
+    if (!granted) {
         return;
     }
     closeOverlays();
@@ -1650,13 +2247,6 @@ async function handleCreateRoomSubmit() {
         return;
     }
 
-    const exists = await probeRoomExistence(target);
-    if (exists) {
-        closeOverlays();
-        requestJoinRoom(target);
-        return;
-    }
-
     const clean = ensureRoom(target);
     const pw = (createRoomPasswordInput?.value || "").trim().slice(0, 20);
     const rawMax = parseInt((createRoomMaxUsersInput?.value || "").trim(), 10);
@@ -1673,7 +2263,14 @@ async function handleCreateRoomSubmit() {
         creatorAnon,
         hostId: assignedHost
     };
-    knownRoomMeta.set(clean, { password: pw, maxUsers, creatorAnon, updatedAt: Date.now() });
+    knownRoomMeta.set(clean, {
+        hasPassword: Boolean(pw),
+        maxUsers,
+        creatorAnon,
+        updatedAt: Date.now()
+    });
+    myRoomToken = issueSessionToken(clean, CLIENT_ID);
+    getAuthorizedMap(clean).set(CLIENT_ID, myRoomToken);
 
     closeOverlays();
     startLoadingIntoRoom(clean);
@@ -1746,6 +2343,7 @@ msgInputEl?.addEventListener("keydown", e => {
 });
 
 callControlBtn?.addEventListener("click", async () => {
+    if (!state.currentRoom) return;
     inCall = !inCall;
     if (inCall) {
         muted = false;
@@ -1762,11 +2360,12 @@ callControlBtn?.addEventListener("click", async () => {
     }
     broadcastPacket("presence", {
         vc: getLocalVcPayload(),
-        roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-    });
+        roomMeta: getRoomMetaPayload(state.currentRoom)
+    }, state.currentRoom);
 });
 
 muteControlBtn?.addEventListener("click", () => {
+    if (!state.currentRoom) return;
     if (forceMuted) {
         forceMuted = false;
         muted = false;
@@ -1780,8 +2379,8 @@ muteControlBtn?.addEventListener("click", () => {
     renderRoom();
     broadcastPacket("presence", {
         vc: getLocalVcPayload(),
-        roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-    });
+        roomMeta: getRoomMetaPayload(state.currentRoom)
+    }, state.currentRoom);
 });
 
 manageDataBtn?.addEventListener("click", () => openOverlay(dataManagementPopup));
@@ -1818,6 +2417,10 @@ clearDataBtn?.addEventListener("click", () => {
     clearHostTimers();
     blockedMessageUsers.clear();
     forceMutedVoiceUsers.clear();
+    authorizedRoomMembers.clear();
+    myRoomToken = "";
+    pendingImageDataUrl = "";
+    renderPendingImagePreview();
     roomHostId = null;
     inCall = false;
     muted = false;
@@ -1826,7 +2429,7 @@ clearDataBtn?.addEventListener("click", () => {
     hasLoggedIn = false;
     try {
         localStorage.removeItem(STORAGE_KEY);
-    } catch {}
+    } catch { }
     state = loadState();
     syncPublicCounts();
     renderTopbar();
@@ -1860,10 +2463,11 @@ clearChatBtn?.addEventListener("click", () => {
 window.addEventListener("beforeunload", () => {
     stopMicCapture();
     if (state.currentRoom) {
-        broadcastPacket("leave", {});
+        broadcastPacket("leave", {}, state.currentRoom);
     }
 });
 
+setupInputMentionOverlay();
 setupMqttTransports();
 
 heartbeatInterval = setInterval(() => {
@@ -1872,7 +2476,7 @@ heartbeatInterval = setInterval(() => {
         broadcastPacket("presence", {
             vc: getLocalVcPayload(),
             roomMeta: getRoomMetaPayload(state.currentRoom)
-        });
+        }, state.currentRoom);
     }
 }, 5000);
 
