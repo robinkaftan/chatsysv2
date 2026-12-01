@@ -531,7 +531,7 @@ a.topbar-dropdown-entry:active {
     width: 100%;
     min-height: 2.4rem;
     padding: 0.5rem;
-    margin-bottom: 0.3rem;
+    margin-bottom: 0.2rem;
     box-sizing: border-box;
     overflow: flow-root;
 }
@@ -555,6 +555,7 @@ a.topbar-dropdown-entry:active {
 
 .message-content {
     position: relative;
+    top: -0.1rem;
     margin: 0 0 0 2.7rem;
     padding: 0.1rem;
     line-height: 1.2rem;
