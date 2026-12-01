@@ -5,9 +5,11 @@ const PUBLIC_ROOMS = ["Public 1", "Public 2", "Public 3"];
 const MAX_ATTACHED_IMAGES = 1;
 const MAX_IMAGE_DIMENSION = 360;
 const MAX_IMAGE_CHARS = 48000;
-const IMAGE_CHUNK_SIZE = 4000;
-const IMAGE_CHUNK_DELAY_MS = 35;
-const IMAGE_TRANSFER_TTL_MS = 45000;
+const IMAGE_CHUNK_SIZE = 3600;
+const IMAGE_CHUNK_DELAY_MS = 20;
+const IMAGE_RETRY_DELAY_MS = 1200;
+const IMAGE_MAX_RETRIES = 4;
+const IMAGE_TRANSFER_TTL_MS = 60000;
 
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
@@ -69,6 +71,7 @@ const roomCryptoKeyCache = new Map();
 const blockedMessageUsers = new Set();
 const forceMutedVoiceUsers = new Set();
 const pendingImageTransfers = new Map();
+const sentImageCache = new Map();
 
 let micStream = null;
 let audioCtx = null;
@@ -277,11 +280,24 @@ async function addAttachedFiles(fileList) {
     renderAttachmentPreviews();
 }
 
+function clearImageTransferTimer(transfer) {
+    if (transfer?.retryTimer) {
+        clearTimeout(transfer.retryTimer);
+        transfer.retryTimer = null;
+    }
+}
+
 function pruneStaleImageTransfers() {
     const now = Date.now();
     for (const [transferId, entry] of pendingImageTransfers.entries()) {
         if (now - entry.updatedAt > IMAGE_TRANSFER_TTL_MS) {
+            clearImageTransferTimer(entry);
             pendingImageTransfers.delete(transferId);
+        }
+    }
+    for (const [transferId, cached] of sentImageCache.entries()) {
+        if (now - cached.ts > IMAGE_TRANSFER_TTL_MS) {
+            sentImageCache.delete(transferId);
         }
     }
 }
@@ -314,12 +330,10 @@ function upsertRoomMessage(roomName, msgObj) {
     }
 }
 
-async function sendChunkedImage(roomName, messageId, dataUrl, author, ts) {
-    const chunks = splitDataUrlIntoChunks(dataUrl);
-    if (chunks.length === 0) return;
-
-    const transferId = `${messageId}_img`;
-    for (let index = 0; index < chunks.length; index++) {
+async function sendSpecificChunks(roomName, transferId, messageId, author, ts, chunks, indices) {
+    for (let i = 0; i < indices.length; i++) {
+        const index = indices[i];
+        if (!Number.isInteger(index) || index < 0 || index >= chunks.length) continue;
         lastPacketInfo = `Sending img chunk ${index + 1}/${chunks.length}`;
         await broadcastPacket("img_chunk", {
             transferId,
@@ -330,10 +344,84 @@ async function sendChunkedImage(roomName, messageId, dataUrl, author, ts) {
             total: chunks.length,
             chunk: chunks[index]
         }, roomName, { skipGlobalPresence: true });
-        if (index < chunks.length - 1) {
+        if (i < indices.length - 1) {
             await sleep(IMAGE_CHUNK_DELAY_MS);
         }
     }
+}
+
+async function sendChunkedImage(roomName, messageId, dataUrl, author, ts) {
+    const chunks = splitDataUrlIntoChunks(dataUrl);
+    if (chunks.length === 0) return;
+
+    const transferId = `${messageId}_img`;
+    sentImageCache.set(transferId, {
+        roomName,
+        messageId,
+        author,
+        ts,
+        chunks,
+        sentAt: Date.now()
+    });
+
+    const allIndices = chunks.map((_, idx) => idx);
+    await sendSpecificChunks(roomName, transferId, messageId, author, ts, chunks, allIndices);
+}
+
+function scheduleMissingChunkRetry(transferId) {
+    const transfer = pendingImageTransfers.get(transferId);
+    if (!transfer) return;
+    clearImageTransferTimer(transfer);
+
+    if (transfer.retries >= IMAGE_MAX_RETRIES) return;
+
+    transfer.retryTimer = setTimeout(() => {
+        const current = pendingImageTransfers.get(transferId);
+        if (!current || current.receivedCount >= current.total) return;
+
+        const missing = [];
+        for (let i = 0; i < current.total; i++) {
+            if (current.chunks[i] === null) {
+                missing.push(i);
+            }
+        }
+        if (missing.length === 0) return;
+
+        current.retries += 1;
+        lastPacketInfo = `Requesting ${missing.length} missing img chunks`;
+        broadcastPacket("img_chunk_req", {
+            transferId: current.transferId,
+            messageId: current.messageId,
+            missing
+        }, current.roomName, { skipGlobalPresence: true });
+
+        scheduleMissingChunkRetry(transferId);
+    }, IMAGE_RETRY_DELAY_MS);
+}
+
+async function handleIncomingChunkRequest(packet) {
+    const data = packet.data || {};
+    const transferId = typeof data.transferId === "string" ? data.transferId : "";
+    const missing = Array.isArray(data.missing) ? data.missing : [];
+    if (!transferId || missing.length === 0) return;
+
+    const cached = sentImageCache.get(transferId);
+    if (!cached) return;
+
+    const validIndices = missing
+        .filter(idx => Number.isInteger(idx) && idx >= 0 && idx < cached.chunks.length)
+        .slice(0, 32);
+    if (validIndices.length === 0) return;
+
+    await sendSpecificChunks(
+        cached.roomName,
+        transferId,
+        cached.messageId,
+        cached.author,
+        cached.ts,
+        cached.chunks,
+        validIndices
+    );
 }
 
 function handleIncomingImageChunk(packet) {
@@ -353,6 +441,7 @@ function handleIncomingImageChunk(packet) {
     let transfer = pendingImageTransfers.get(transferId);
     if (!transfer) {
         transfer = {
+            transferId,
             roomName,
             messageId,
             senderId: packet.senderId,
@@ -361,6 +450,8 @@ function handleIncomingImageChunk(packet) {
             total,
             chunks: new Array(total).fill(null),
             receivedCount: 0,
+            retries: 0,
+            retryTimer: null,
             updatedAt: Date.now()
         };
         pendingImageTransfers.set(transferId, transfer);
@@ -376,6 +467,7 @@ function handleIncomingImageChunk(packet) {
     lastPacketInfo = `Receiving img chunk ${transfer.receivedCount}/${transfer.total}`;
 
     if (transfer.receivedCount === transfer.total) {
+        clearImageTransferTimer(transfer);
         const assembled = transfer.chunks.join("");
         pendingImageTransfers.delete(transferId);
         const validImages = sanitizeImageList([assembled]);
@@ -401,6 +493,8 @@ function handleIncomingImageChunk(packet) {
         if (state.currentRoom === roomName) {
             renderRoom();
         }
+    } else {
+        scheduleMissingChunkRetry(transferId);
     }
 }
 
@@ -1085,6 +1179,8 @@ function applyIncomingPacket(packet) {
         }
     } else if (packet.type === "img_chunk") {
         handleIncomingImageChunk(packet);
+    } else if (packet.type === "img_chunk_req") {
+        handleIncomingChunkRequest(packet);
     } else if (packet.type === "sync_request") {
         if (!sections.room?.hidden && state.currentRoom === roomName) {
             broadcastPacket("presence", {
@@ -2149,7 +2245,11 @@ clearDataBtn?.addEventListener("click", () => {
     stopMicCapture();
     clearHostTimers();
     clearPendingAttachments();
+    for (const tr of pendingImageTransfers.values()) {
+        clearImageTransferTimer(tr);
+    }
     pendingImageTransfers.clear();
+    sentImageCache.clear();
     blockedMessageUsers.clear();
     forceMutedVoiceUsers.clear();
     roomHostId = null;
