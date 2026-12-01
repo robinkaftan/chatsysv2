@@ -3,10 +3,11 @@ const CLIENT_ID = `peer_${Math.random().toString(36).slice(2, 10)}_${Date.now().
 const SPEAKING_THRESHOLD = 0.025;
 const PUBLIC_ROOMS = ["Public 1", "Public 2", "Public 3"];
 const MAX_ATTACHED_IMAGES = 1;
-const MAX_IMAGE_DIMENSION = 480;
-const MAX_IMAGE_CHARS = 75000;
-const IMAGE_CHUNK_SIZE = 14000;
-const IMAGE_TRANSFER_TTL_MS = 30000;
+const MAX_IMAGE_DIMENSION = 360;
+const MAX_IMAGE_CHARS = 48000;
+const IMAGE_CHUNK_SIZE = 4000;
+const IMAGE_CHUNK_DELAY_MS = 35;
+const IMAGE_TRANSFER_TTL_MS = 45000;
 
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
@@ -173,6 +174,10 @@ imageFileInput.multiple = false;
 imageFileInput.hidden = true;
 document.body.appendChild(imageFileInput);
 
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 function sanitizeImageList(rawImages) {
     if (!Array.isArray(rawImages)) return [];
     return rawImages
@@ -206,7 +211,7 @@ function encodeImageFile(file) {
                     return;
                 }
 
-                const qualities = [0.68, 0.52, 0.36];
+                const qualities = [0.6, 0.45, 0.3];
                 const scales = [scale, scale * 0.75, scale * 0.5];
 
                 for (const s of scales) {
@@ -226,8 +231,8 @@ function encodeImageFile(file) {
                     }
                 }
 
-                const fallback = canvas.toDataURL("image/jpeg", 0.25);
-                resolve(fallback.length <= MAX_IMAGE_CHARS * 1.2 ? fallback : null);
+                const fallback = canvas.toDataURL("image/jpeg", 0.22);
+                resolve(fallback.length <= MAX_IMAGE_CHARS * 1.25 ? fallback : null);
             };
             img.onerror = () => resolve(null);
             img.src = rawDataUrl;
@@ -324,7 +329,10 @@ async function sendChunkedImage(roomName, messageId, dataUrl, author, ts) {
             index,
             total: chunks.length,
             chunk: chunks[index]
-        }, roomName);
+        }, roomName, { skipGlobalPresence: true });
+        if (index < chunks.length - 1) {
+            await sleep(IMAGE_CHUNK_DELAY_MS);
+        }
     }
 }
 
@@ -365,6 +373,7 @@ function handleIncomingImageChunk(packet) {
         transfer.receivedCount += 1;
     }
     transfer.updatedAt = Date.now();
+    lastPacketInfo = `Receiving img chunk ${transfer.receivedCount}/${transfer.total}`;
 
     if (transfer.receivedCount === transfer.total) {
         const assembled = transfer.chunks.join("");
@@ -388,6 +397,7 @@ function handleIncomingImageChunk(packet) {
             });
         }
 
+        lastPacketInfo = `Assembled img [${transfer.messageId.slice(-8)}]`;
         if (state.currentRoom === roomName) {
             renderRoom();
         }
@@ -1131,7 +1141,7 @@ function getRoomMetaPayload(roomName) {
     };
 }
 
-async function dispatchSignedPacket(packet, targetRoom) {
+async function dispatchSignedPacket(packet, targetRoom, options = {}) {
     const serialized = JSON.stringify(packet);
     const slug = roomSlug(targetRoom);
     const deliveries = [];
@@ -1155,7 +1165,9 @@ async function dispatchSignedPacket(packet, targetRoom) {
                             transportStatus[id] = "online";
                             resolve();
                         });
-                        client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
+                        if (!options.skipGlobalPresence) {
+                            client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
+                        }
                     } catch {
                         resolve();
                     }
@@ -1182,11 +1194,11 @@ async function dispatchSignedPacket(packet, targetRoom) {
     }
 }
 
-async function broadcastPacket(type, data, targetRoom = state.currentRoom) {
+async function broadcastPacket(type, data, targetRoom = state.currentRoom, options = {}) {
     if (!targetRoom) return null;
     const packet = await createSignedPacket(targetRoom, type, data);
     seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
-    await dispatchSignedPacket(packet, targetRoom);
+    await dispatchSignedPacket(packet, targetRoom, options);
     return packet;
 }
 
