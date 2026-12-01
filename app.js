@@ -5,7 +5,7 @@ const PUBLIC_ROOMS = ["Public 1", "Public 2", "Public 3"];
 const MAX_ATTACHED_IMAGES = 1;
 const MAX_IMAGE_DIMENSION = 160;
 const MAX_IMAGE_CHARS = 24000;
-const IMAGE_TRANSFER_TTL_MS = 60000;
+const PUBLIC_PING_INTERVAL_MS = 4000;
 
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
@@ -170,6 +170,10 @@ imageFileInput.accept = "image/*";
 imageFileInput.multiple = false;
 imageFileInput.hidden = true;
 document.body.appendChild(imageFileInput);
+
+function isOnMainMenu() {
+    return Boolean(!sections.idEntry?.hidden || !sections.login?.hidden);
+}
 
 function sanitizeImageList(rawImages) {
     if (!Array.isArray(rawImages)) return [];
@@ -477,6 +481,9 @@ function showSection(targetName) {
         if (!el) return;
         el.hidden = name !== targetName;
     });
+    if (targetName === "idEntry" || targetName === "login") {
+        pingPublicRooms();
+    }
 }
 
 function openOverlay(popupEl) {
@@ -928,12 +935,30 @@ function rebuildRoomParticipants(roomName) {
     roomData.vcUsers = vcList;
 }
 
+function pingPublicRooms() {
+    PUBLIC_ROOMS.forEach(pub => {
+        broadcastPacket("public_ping", {
+            room: pub
+        }, pub, { forceGlobalPresence: true });
+    });
+}
+
 function applyIncomingPacket(packet) {
     const roomName = ensureRoom(packet.room);
     const roomData = state.rooms[roomName];
 
     if (packet.type === "leave") {
         removePeerFromRoom(roomName, packet.senderId, packet.data?.peerId || null);
+        return;
+    }
+
+    if (packet.type === "public_ping") {
+        if (!sections.room?.hidden && state.currentRoom === roomName) {
+            broadcastPacket("presence", {
+                vc: getLocalVcPayload(),
+                roomMeta: getRoomMetaPayload(roomName)
+            }, roomName, { forceGlobalPresence: true });
+        }
         return;
     }
 
@@ -973,7 +998,7 @@ function applyIncomingPacket(packet) {
             broadcastPacket("presence", {
                 vc: getLocalVcPayload(),
                 roomMeta: getRoomMetaPayload(roomName)
-            });
+            }, roomName, { forceGlobalPresence: true });
             const recent = roomData.messages.filter(m => !m.sending && !m.system).slice(-25);
             if (recent.length > 0) {
                 broadcastPacket("history_sync", { messages: recent });
@@ -1048,7 +1073,7 @@ async function dispatchSignedPacket(packet, targetRoom, options = {}) {
                             transportStatus[id] = "online";
                             resolve();
                         });
-                        if (!options.skipGlobalPresence) {
+                        if (options.forceGlobalPresence || isPublicRoom(targetRoom) || packet.type === "presence" || packet.type === "leave") {
                             client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
                         }
                     } catch {
@@ -1099,9 +1124,13 @@ function setupMqttTransports() {
             client.on("connect", () => {
                 transportStatus[broker.id] = "online";
                 client.subscribe("chatsysv2/global/presence");
+                PUBLIC_ROOMS.forEach(pub => {
+                    client.subscribe(`chatsysv2/rooms/${roomSlug(pub)}`);
+                });
                 if (state.currentRoom) {
                     client.subscribe(`chatsysv2/rooms/${roomSlug(state.currentRoom)}`);
                 }
+                pingPublicRooms();
                 refreshOverlayInfo();
             });
 
@@ -1176,7 +1205,7 @@ function bindPeerConnection(conn) {
         broadcastPacket("presence", {
             vc: getLocalVcPayload(),
             roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-        });
+        }, state.currentRoom, { forceGlobalPresence: true });
     });
 
     conn.on("data", data => {
@@ -1227,7 +1256,7 @@ function createPeerInstance(desiredId = null) {
         broadcastPacket("presence", {
             vc: getLocalVcPayload(),
             roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-        });
+        }, state.currentRoom, { forceGlobalPresence: true });
         refreshOverlayInfo();
     });
 
@@ -1260,6 +1289,10 @@ function joinRoomTransports(roomName) {
     }
     setupNtfyStreams(roomName);
     setupPeerMesh(roomName);
+    broadcastPacket("presence", {
+        vc: getLocalVcPayload(),
+        roomMeta: getRoomMetaPayload(roomName)
+    }, roomName, { forceGlobalPresence: true });
     broadcastPacket("sync_request", {
         vc: getLocalVcPayload(),
         roomMeta: getRoomMetaPayload(roomName)
@@ -1277,11 +1310,11 @@ function leaveCurrentRoom(skipBroadcast = false) {
         if (!skipBroadcast) {
             broadcastPacket("leave", {
                 vc: { inCall: false, muted: false, forceMuted: false, speaking: false }
-            }, roomName);
+            }, roomName, { forceGlobalPresence: true });
         }
 
         for (const client of mqttClients.values()) {
-            if (client && client.connected) {
+            if (client && client.connected && !isPublicRoom(roomName)) {
                 try {
                     client.unsubscribe(`chatsysv2/rooms/${slug}`);
                 } catch {}
@@ -1707,7 +1740,7 @@ function setUsernameAndProceed(newName, nextSection = "idEntry") {
         broadcastPacket("presence", {
             vc: getLocalVcPayload(),
             roomMeta: getRoomMetaPayload(state.currentRoom)
-        });
+        }, state.currentRoom, { forceGlobalPresence: true });
     }
 }
 
@@ -1971,7 +2004,7 @@ callControlBtn?.addEventListener("click", async () => {
     broadcastPacket("presence", {
         vc: getLocalVcPayload(),
         roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-    });
+    }, state.currentRoom, { forceGlobalPresence: true });
 });
 
 muteControlBtn?.addEventListener("click", () => {
@@ -1989,7 +2022,7 @@ muteControlBtn?.addEventListener("click", () => {
     broadcastPacket("presence", {
         vc: getLocalVcPayload(),
         roomMeta: state.currentRoom ? getRoomMetaPayload(state.currentRoom) : null
-    });
+    }, state.currentRoom, { forceGlobalPresence: true });
 });
 
 manageDataBtn?.addEventListener("click", () => openOverlay(dataManagementPopup));
@@ -2069,7 +2102,7 @@ clearChatBtn?.addEventListener("click", () => {
 window.addEventListener("beforeunload", () => {
     stopMicCapture();
     if (state.currentRoom) {
-        broadcastPacket("leave", {});
+        broadcastPacket("leave", {}, state.currentRoom, { forceGlobalPresence: true });
     }
 });
 
@@ -2081,9 +2114,11 @@ heartbeatInterval = setInterval(() => {
         broadcastPacket("presence", {
             vc: getLocalVcPayload(),
             roomMeta: getRoomMetaPayload(state.currentRoom)
-        });
+        }, state.currentRoom, { forceGlobalPresence: true });
+    } else if (isOnMainMenu()) {
+        pingPublicRooms();
     }
-}, 5000);
+}, PUBLIC_PING_INTERVAL_MS);
 
 syncPublicCounts();
 renderTopbar();
