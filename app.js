@@ -1451,11 +1451,9 @@ async function dispatchSignedPacket(packet, targetRoom) {
 
     for (const conn of peerConnections.values()) {
         if (conn && conn.open) {
-            deliveries.push(
-                Promise.resolve().then(() => {
-                    conn.send(packet);
-                }).catch(() => { })
-            );
+            try {
+                conn.send(packet);
+            } catch { }
         }
     }
 
@@ -1484,7 +1482,7 @@ async function dispatchSignedPacket(packet, targetRoom) {
                     body: serialized
                 }).then(res => {
                     if (res.status === 429) {
-                        ntfyBackoffUntil = Date.now() + 30000;
+                        ntfyBackoffUntil = Date.now() + 10000;
                         transportStatus[srv.id] = "rate_limited";
                         return;
                     }
