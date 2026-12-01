@@ -6,6 +6,8 @@ const MAX_ATTACHED_IMAGES = 1;
 const MAX_IMAGE_DIMENSION = 160;
 const MAX_IMAGE_CHARS = 24000;
 const PUBLIC_PING_INTERVAL_MS = 4000;
+const PEER_STALE_MS = 7000;
+const PEER_PRUNE_INTERVAL_MS = 2500;
 
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
@@ -90,6 +92,7 @@ const knownPeerIds = new Set();
 const mqttClients = new Map();
 const ntfyStreams = [];
 let heartbeatInterval = null;
+let pruneInterval = null;
 const onlinePeersByRoom = new Map();
 
 const sections = {
@@ -853,7 +856,7 @@ function pruneStalePeers() {
 
     for (const [roomName, roomPeers] of onlinePeersByRoom.entries()) {
         for (const [peerId, info] of roomPeers.entries()) {
-            if (now - info.lastSeen > 18000) {
+            if (now - info.lastSeen > PEER_STALE_MS) {
                 roomPeers.delete(peerId);
                 if (!isPublicRoom(roomName) && state.currentRoom === roomName && peerId === roomHostId) {
                     departedHosts.push({ roomName, peerId });
@@ -1049,6 +1052,18 @@ function getRoomMetaPayload(roomName) {
     };
 }
 
+function sendBeaconToRelays(packet, targetRoom) {
+    const serialized = JSON.stringify(packet);
+    const slug = roomSlug(targetRoom);
+    for (const srv of NTFY_SERVERS) {
+        try {
+            if (navigator.sendBeacon) {
+                navigator.sendBeacon(`${srv.base}/chatsysv2_${slug}`, serialized);
+            }
+        } catch {}
+    }
+}
+
 async function dispatchSignedPacket(packet, targetRoom, options = {}) {
     const serialized = JSON.stringify(packet);
     const slug = roomSlug(targetRoom);
@@ -1069,12 +1084,12 @@ async function dispatchSignedPacket(packet, targetRoom, options = {}) {
             deliveries.push(
                 new Promise(resolve => {
                     try {
-                        client.publish(`chatsysv2/rooms/${slug}`, serialized, { qos: 0 }, () => {
+                        client.publish(`chatsysv2/rooms/${slug}`, serialized, { qos: 1 }, () => {
                             transportStatus[id] = "online";
                             resolve();
                         });
                         if (options.forceGlobalPresence || isPublicRoom(targetRoom) || packet.type === "presence" || packet.type === "leave") {
-                            client.publish("chatsysv2/global/presence", serialized, { qos: 0 });
+                            client.publish("chatsysv2/global/presence", serialized, { qos: 1 });
                         }
                     } catch {
                         resolve();
@@ -1088,7 +1103,8 @@ async function dispatchSignedPacket(packet, targetRoom, options = {}) {
         deliveries.push(
             fetch(`${srv.base}/chatsysv2_${slug}`, {
                 method: "POST",
-                body: serialized
+                body: serialized,
+                keepalive: true
             }).then(res => {
                 if (res.ok) transportStatus[srv.id] = "online";
             }).catch(() => {
@@ -1282,6 +1298,8 @@ function setupPeerMesh(roomName) {
 
 function joinRoomTransports(roomName) {
     const slug = roomSlug(roomName);
+    onlinePeersByRoom.delete(slug);
+    onlinePeersByRoom.delete(roomName);
     for (const client of mqttClients.values()) {
         if (client && client.connected) {
             client.subscribe(`chatsysv2/rooms/${slug}`);
@@ -1299,7 +1317,7 @@ function joinRoomTransports(roomName) {
     }, roomName);
 }
 
-function leaveCurrentRoom(skipBroadcast = false) {
+async function leaveCurrentRoom(skipBroadcast = false) {
     const roomName = state.currentRoom;
     clearHostTimers();
     clearPendingAttachments();
@@ -1308,7 +1326,7 @@ function leaveCurrentRoom(skipBroadcast = false) {
     if (roomName) {
         const slug = roomSlug(roomName);
         if (!skipBroadcast) {
-            broadcastPacket("leave", {
+            await broadcastPacket("leave", {
                 vc: { inCall: false, muted: false, forceMuted: false, speaking: false }
             }, roomName, { forceGlobalPresence: true });
         }
@@ -1333,6 +1351,7 @@ function leaveCurrentRoom(skipBroadcast = false) {
     destroyPeerInstance();
 
     if (roomName) {
+        onlinePeersByRoom.delete(roomName);
         rebuildRoomParticipants(roomName);
     }
     syncPublicCounts();
@@ -2028,14 +2047,14 @@ muteControlBtn?.addEventListener("click", () => {
 manageDataBtn?.addEventListener("click", () => openOverlay(dataManagementPopup));
 settingsBtn?.addEventListener("click", () => openOverlay(settingsPopup));
 
-switchRoomBtn?.addEventListener("click", () => {
+switchRoomBtn?.addEventListener("click", async () => {
     closeOverlays();
-    leaveCurrentRoom();
+    await leaveCurrentRoom();
 });
 
-leaveCurrentRoomBtn?.addEventListener("click", () => {
+leaveCurrentRoomBtn?.addEventListener("click", async () => {
     closeOverlays();
-    leaveCurrentRoom();
+    await leaveCurrentRoom();
 });
 
 changeNameBtn?.addEventListener("click", () => {
@@ -2060,6 +2079,7 @@ clearDataBtn?.addEventListener("click", () => {
     clearPendingAttachments();
     blockedMessageUsers.clear();
     forceMutedVoiceUsers.clear();
+    onlinePeersByRoom.clear();
     roomHostId = null;
     inCall = false;
     muted = false;
@@ -2099,14 +2119,26 @@ clearChatBtn?.addEventListener("click", () => {
     renderRoom();
 });
 
-window.addEventListener("beforeunload", () => {
+function flushLeaveOnUnload() {
     stopMicCapture();
-    if (state.currentRoom) {
-        broadcastPacket("leave", {}, state.currentRoom, { forceGlobalPresence: true });
-    }
-});
+    if (!state.currentRoom) return;
+    const targetRoom = state.currentRoom;
+    createSignedPacket(targetRoom, "leave", {
+        vc: { inCall: false, muted: false, forceMuted: false, speaking: false }
+    }).then(packet => {
+        sendBeaconToRelays(packet, targetRoom);
+        dispatchSignedPacket(packet, targetRoom, { forceGlobalPresence: true });
+    }).catch(() => {});
+}
+
+window.addEventListener("pagehide", flushLeaveOnUnload);
+window.addEventListener("beforeunload", flushLeaveOnUnload);
 
 setupMqttTransports();
+
+pruneInterval = setInterval(() => {
+    pruneStalePeers();
+}, PEER_PRUNE_INTERVAL_MS);
 
 heartbeatInterval = setInterval(() => {
     pruneStalePeers();
