@@ -1382,10 +1382,14 @@ function applyIncomingPacket(packet) {
         }
     } else if (packet.type === "sync_request") {
         if (!sections.room?.hidden && state.currentRoom === roomName && (isPublicRoom(roomName) || myRoomToken || getCurrentRoomHostId(roomName) === CLIENT_ID)) {
-            broadcastPacket("presence", {
-                vc: getLocalVcPayload(),
-                roomMeta: getRoomMetaPayload(roomName)
-            }, roomName);
+            const existingPeer = onlinePeersByRoom.get(roomName)?.get(packet.senderId);
+            const recentlySeen = existingPeer && (Date.now() - existingPeer.lastSeen < 4000);
+            if (!recentlySeen) {
+                broadcastPacket("presence", {
+                    vc: getLocalVcPayload(),
+                    roomMeta: getRoomMetaPayload(roomName)
+                }, roomName);
+            }
             const recent = roomData.messages.filter(m => !m.sending && !m.system).slice(-25);
             if (recent.length > 0) {
                 broadcastPacket("history_sync", { messages: recent }, roomName);
@@ -1762,10 +1766,6 @@ function joinRoomTransports(roomName) {
     }
     setupNtfyStreams(roomName);
     setupPeerMesh(roomName);
-    broadcastPacket("presence", {
-        vc: getLocalVcPayload(),
-        roomMeta: getRoomMetaPayload(roomName)
-    }, roomName);
     broadcastPacket("sync_request", {
         vc: getLocalVcPayload(),
         roomMeta: getRoomMetaPayload(roomName)
