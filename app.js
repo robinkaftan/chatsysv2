@@ -4,6 +4,12 @@ const SPEAKING_THRESHOLD = 0.025;
 const PUBLIC_ROOMS = ["Public 1", "Public 2", "Public 3"];
 const MAX_IMAGE_DATA_URL_LENGTH = 900000;
 
+const P2P_SERVERS = [
+    { id: "peerjs_cloud", host: "0.peerjs.com", port: 443, path: "/", key: "peerjs", secure: true },
+    { id: "peerjs_alt", host: "peerjs-server.herokuapp.com", port: 443, path: "/", key: "peerjs", secure: true },
+    { id: "peerjs_local", host: "localhost", port: 9000, path: "/peerjs", key: "peerjs", secure: false }
+];
+
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
     { id: "hivemq", url: "wss://broker.hivemq.com:8884/mqtt" },
@@ -63,6 +69,7 @@ let pendingImageDataUrl = "";
 let msgInputBoxEl = null;
 let msgInputBackdropEl = null;
 let pendingImagePreviewEl = null;
+let ntfyBackoffUntil = 0;
 
 const knownRoomMeta = new Map();
 const roomCryptoKeyCache = new Map();
@@ -79,15 +86,17 @@ let lastBroadcastSpeaking = false;
 
 const seenPackets = new Map();
 const transportStatus = {
-    peerjs: "connecting",
     emqx: "connecting",
     hivemq: "connecting",
     mosquitto: "connecting",
     ntfy_main: "connecting"
 };
+P2P_SERVERS.forEach(srv => {
+    transportStatus[srv.id] = "connecting";
+});
 
 let lastPacketInfo = "No packets received yet";
-let activePeer = null;
+const p2pInstances = new Map();
 const peerConnections = new Map();
 const knownPeerIds = new Set();
 const mqttClients = new Map();
@@ -160,6 +169,21 @@ const voiceCalls = new Map();
 const remoteAudioEls = new Map();
 const pendingIncomingCalls = [];
 
+function getLocalPeerIds() {
+    const ids = new Set();
+    for (const entry of p2pInstances.values()) {
+        if (entry?.peer?.id) {
+            ids.add(entry.peer.id);
+        }
+    }
+    return ids;
+}
+
+function isLocalPeerId(peerId) {
+    if (!peerId) return false;
+    return getLocalPeerIds().has(peerId);
+}
+
 function getOrCreateRemoteAudio(remotePeerId, senderId = "", senderName = "") {
     let audioEl = remoteAudioEls.get(remotePeerId);
     if (!audioEl) {
@@ -175,7 +199,7 @@ function getOrCreateRemoteAudio(remotePeerId, senderId = "", senderName = "") {
 }
 
 function attachVoiceCallHandlers(call) {
-    if (!call || !call.peer) return;
+    if (!call || !call.peer || isLocalPeerId(call.peer)) return;
     const remotePeerId = call.peer;
     const existing = voiceCalls.get(remotePeerId);
     if (existing && existing !== call) {
@@ -212,22 +236,28 @@ function attachVoiceCallHandlers(call) {
 }
 
 function callRoomPeer(remotePeerId) {
-    if (!inCall || !micStream || !activePeer || !activePeer.open || !remotePeerId || remotePeerId === activePeer.id) {
+    if (!inCall || !micStream || !remotePeerId || isLocalPeerId(remotePeerId)) {
         return;
     }
     if (voiceCalls.has(remotePeerId)) return;
-    try {
-        const call = activePeer.call(remotePeerId, micStream, {
-            metadata: {
-                room: state.currentRoom,
-                senderId: CLIENT_ID,
-                senderName: getActiveUsername()
+
+    for (const entry of p2pInstances.values()) {
+        const peer = entry?.peer;
+        if (!peer || peer.destroyed || !peer.open) continue;
+        try {
+            const call = peer.call(remotePeerId, micStream, {
+                metadata: {
+                    room: state.currentRoom,
+                    senderId: CLIENT_ID,
+                    senderName: getActiveUsername()
+                }
+            });
+            if (call) {
+                attachVoiceCallHandlers(call);
+                break;
             }
-        });
-        if (call) {
-            attachVoiceCallHandlers(call);
-        }
-    } catch { }
+        } catch { }
+    }
 }
 
 function answerPendingVoiceCalls() {
@@ -865,11 +895,13 @@ async function computePacketTag(corePayload) {
 }
 
 async function createSignedPacket(room, type, data) {
+    const peerIds = Array.from(getLocalPeerIds());
     const plainPayload = {
         senderName: getActiveUsername(),
         roomToken: room === state.currentRoom ? myRoomToken : "",
         ...(data || {}),
-        peerId: activePeer?.id || null
+        peerId: peerIds[0] || null,
+        peerIds
     };
     const enc = await encryptRoomPayload(room, plainPayload);
     const core = {
@@ -998,17 +1030,21 @@ function handleRoomHostDeparture(roomName, departedPeerId) {
     }, 600);
 }
 
-function removePeerFromRoom(roomName, senderId, remotePeerId = null) {
+function removePeerFromRoom(roomName, senderId, remotePeerIds = []) {
     const clean = ensureRoom(roomName);
     onlinePeersByRoom.get(clean)?.delete(senderId);
     getAuthorizedMap(clean).delete(senderId);
 
-    if (remotePeerId && peerConnections.has(remotePeerId)) {
-        const conn = peerConnections.get(remotePeerId);
-        peerConnections.delete(remotePeerId);
-        try {
-            conn.close();
-        } catch { }
+    for (const remotePeerId of remotePeerIds) {
+        if (!remotePeerId) continue;
+        for (const [key, conn] of peerConnections.entries()) {
+            if (conn?.peer === remotePeerId || key.endsWith(`:${remotePeerId}`)) {
+                peerConnections.delete(key);
+                try {
+                    conn.close();
+                } catch { }
+            }
+        }
     }
 
     rebuildRoomParticipants(clean);
@@ -1093,7 +1129,7 @@ async function verifyAndConsumePacket(rawPacket, viaRelay) {
 
     const dedupeKey = `${rawPacket.packetId}:${rawPacket.tag}`;
     if (seenPackets.has(dedupeKey)) {
-        lastPacketInfo = `Dropped duplicate ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
+        lastPacketInfo = `First-wins dropped duplicate ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
         return;
     }
 
@@ -1109,7 +1145,7 @@ async function verifyAndConsumePacket(rawPacket, viaRelay) {
 
     seenPackets.set(dedupeKey, Date.now());
     pruneSeenPackets();
-    lastPacketInfo = `Accepted encrypted ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
+    lastPacketInfo = `First-wins accepted ${rawPacket.type} via ${viaRelay} [tag ${rawPacket.tag.slice(0, 8)}]`;
 
     if (rawPacket.senderId === CLIENT_ID) {
         return;
@@ -1156,20 +1192,38 @@ async function verifyAndConsumePacket(rawPacket, viaRelay) {
         }
     }
 
-    if (decrypted.peerId && rawPacket.type !== "leave") {
-        knownPeerIds.add(decrypted.peerId);
-        connectToKnownPeer(decrypted.peerId);
+    const remotePeerIds = [];
+    if (Array.isArray(decrypted.peerIds)) {
+        decrypted.peerIds.forEach(id => {
+            if (typeof id === "string" && id && !remotePeerIds.includes(id)) {
+                remotePeerIds.push(id);
+            }
+        });
+    }
+    if (typeof decrypted.peerId === "string" && decrypted.peerId && !remotePeerIds.includes(decrypted.peerId)) {
+        remotePeerIds.push(decrypted.peerId);
     }
 
-    if (inCall && micStream && decrypted.vc?.inCall) {
-        callRoomPeer(decrypted.peerId);
+    if (rawPacket.type !== "leave") {
+        for (const remoteId of remotePeerIds) {
+            if (!isLocalPeerId(remoteId)) {
+                knownPeerIds.add(remoteId);
+                connectToKnownPeer(remoteId);
+                if (inCall && micStream && decrypted.vc?.inCall) {
+                    callRoomPeer(remoteId);
+                }
+            }
+        }
     }
 
     applyIncomingPacket({
         ...rawPacket,
         room: cleanRoom,
         senderName: decrypted.senderName || "Anonymous",
-        data: decrypted
+        data: {
+            ...decrypted,
+            remotePeerIds
+        }
     });
 }
 
@@ -1295,7 +1349,7 @@ function applyIncomingPacket(packet) {
     const roomData = state.rooms[roomName];
 
     if (packet.type === "leave") {
-        removePeerFromRoom(roomName, packet.senderId, packet.data?.peerId || null);
+        removePeerFromRoom(roomName, packet.senderId, packet.data?.remotePeerIds || (packet.data?.peerId ? [packet.data.peerId] : []));
         return;
     }
 
@@ -1392,7 +1446,7 @@ async function dispatchSignedPacket(packet, targetRoom) {
     const deliveries = [];
 
     for (const conn of peerConnections.values()) {
-        if (conn.open) {
+        if (conn && conn.open) {
             deliveries.push(
                 Promise.resolve().then(() => {
                     conn.send(packet);
@@ -1418,17 +1472,24 @@ async function dispatchSignedPacket(packet, targetRoom) {
         }
     }
 
-    for (const srv of NTFY_SERVERS) {
-        deliveries.push(
-            fetch(`${srv.base}/chatsysv2_${slug}`, {
-                method: "POST",
-                body: serialized
-            }).then(res => {
-                if (res.ok) transportStatus[srv.id] = "online";
-            }).catch(() => {
-                transportStatus[srv.id] = "degraded";
-            })
-        );
+    if (Date.now() >= ntfyBackoffUntil) {
+        for (const srv of NTFY_SERVERS) {
+            deliveries.push(
+                fetch(`${srv.base}/chatsysv2_${slug}`, {
+                    method: "POST",
+                    body: serialized
+                }).then(res => {
+                    if (res.status === 429) {
+                        ntfyBackoffUntil = Date.now() + 30000;
+                        transportStatus[srv.id] = "rate_limited";
+                        return;
+                    }
+                    if (res.ok) transportStatus[srv.id] = "online";
+                }).catch(() => {
+                    transportStatus[srv.id] = "degraded";
+                })
+            );
+        }
     }
 
     if (deliveries.length > 0) {
@@ -1530,64 +1591,111 @@ function setupNtfyStreams(roomName) {
     });
 }
 
-function bindPeerConnection(conn) {
-    if (!conn || !conn.peer || conn.peer === activePeer?.id || peerConnections.has(conn.peer)) return;
-    peerConnections.set(conn.peer, conn);
+function bindPeerConnection(conn, serverId) {
+    if (!conn || !conn.peer || isLocalPeerId(conn.peer)) return;
+    const key = `${serverId}:${conn.peer}`;
+    const existing = peerConnections.get(key);
+    if (existing && existing !== conn) {
+        try {
+            existing.close();
+        } catch { }
+    }
+    peerConnections.set(key, conn);
 
     conn.on("open", () => {
-        transportStatus.peerjs = "online";
+        transportStatus[serverId] = "online";
         if (state.currentRoom) {
             broadcastPacket("presence", {
                 vc: getLocalVcPayload(),
                 roomMeta: getRoomMetaPayload(state.currentRoom)
             }, state.currentRoom);
         }
+        refreshOverlayInfo();
     });
 
     conn.on("data", data => {
-        verifyAndConsumePacket(data, "peerjs");
+        verifyAndConsumePacket(data, `p2p:${serverId}`);
     });
 
     conn.on("close", () => {
-        peerConnections.delete(conn.peer);
+        if (peerConnections.get(key) === conn) {
+            peerConnections.delete(key);
+        }
     });
 
     conn.on("error", () => {
-        peerConnections.delete(conn.peer);
+        if (peerConnections.get(key) === conn) {
+            peerConnections.delete(key);
+        }
     });
 }
 
 function connectToKnownPeer(remotePeerId) {
-    if (!activePeer || !activePeer.open || !remotePeerId || remotePeerId === activePeer.id || peerConnections.has(remotePeerId)) {
-        return;
+    if (!remotePeerId || isLocalPeerId(remotePeerId)) return;
+
+    for (const [serverId, entry] of p2pInstances.entries()) {
+        const peer = entry?.peer;
+        if (!peer || peer.destroyed || !peer.open) continue;
+        const key = `${serverId}:${remotePeerId}`;
+        if (peerConnections.has(key)) continue;
+        try {
+            const conn = peer.connect(remotePeerId, { reliable: true });
+            bindPeerConnection(conn, serverId);
+        } catch { }
     }
-    try {
-        const conn = activePeer.connect(remotePeerId, { reliable: true });
-        bindPeerConnection(conn);
-    } catch { }
 }
 
-function destroyPeerInstance() {
-    if (activePeer) {
+function destroyPeerInstances() {
+    for (const conn of peerConnections.values()) {
         try {
-            activePeer.destroy();
+            conn.close();
         } catch { }
-        activePeer = null;
     }
     peerConnections.clear();
+
+    for (const [serverId, entry] of p2pInstances.entries()) {
+        try {
+            entry?.peer?.destroy();
+        } catch { }
+        transportStatus[serverId] = "offline";
+    }
+    p2pInstances.clear();
 }
 
-function createPeerInstance(desiredId = null) {
-    if (typeof Peer === "undefined") return;
-    destroyPeerInstance();
+function createPeerForServer(serverCfg, desiredId) {
+    if (typeof Peer === "undefined" || !serverCfg) return;
+    const existingEntry = p2pInstances.get(serverCfg.id);
+    if (existingEntry?.peer) {
+        try {
+            existingEntry.peer.destroy();
+        } catch { }
+    }
 
-    const peer = desiredId ? new Peer(desiredId) : new Peer();
-    activePeer = peer;
+    transportStatus[serverCfg.id] = "connecting";
 
-    peer.on("open", () => {
-        transportStatus.peerjs = "online";
-        for (const id of knownPeerIds) {
-            connectToKnownPeer(id);
+    const opts = {
+        host: serverCfg.host,
+        port: serverCfg.port,
+        path: serverCfg.path,
+        key: serverCfg.key,
+        secure: serverCfg.secure
+    };
+
+    let peer;
+    try {
+        peer = desiredId ? new Peer(desiredId, opts) : new Peer(opts);
+    } catch {
+        transportStatus[serverCfg.id] = "error";
+        return;
+    }
+
+    p2pInstances.set(serverCfg.id, { config: serverCfg, peer, id: desiredId || null });
+
+    peer.on("open", id => {
+        transportStatus[serverCfg.id] = "online";
+        p2pInstances.set(serverCfg.id, { config: serverCfg, peer, id });
+        for (const remoteId of knownPeerIds) {
+            connectToKnownPeer(remoteId);
         }
         if (state.currentRoom) {
             broadcastPacket("presence", {
@@ -1599,13 +1707,13 @@ function createPeerInstance(desiredId = null) {
     });
 
     peer.on("connection", conn => {
-        bindPeerConnection(conn);
+        bindPeerConnection(conn, serverCfg.id);
     });
 
     peer.on("call", call => {
-        if (!inCall || !state.currentRoom) {
+        if (!inCall || !state.currentRoom || isLocalPeerId(call?.peer)) {
             try {
-                call.close();
+                call?.close();
             } catch { }
             return;
         }
@@ -1621,18 +1729,28 @@ function createPeerInstance(desiredId = null) {
 
     peer.on("error", err => {
         if (desiredId && err?.type === "unavailable-id") {
-            createPeerInstance(null);
+            createPeerForServer(serverCfg, null);
             return;
         }
-        transportStatus.peerjs = "fallback";
+        transportStatus[serverCfg.id] = "fallback";
+        refreshOverlayInfo();
+    });
+
+    peer.on("disconnected", () => {
+        if (transportStatus[serverCfg.id] === "online") {
+            transportStatus[serverCfg.id] = "reconnecting";
+        }
     });
 }
 
 function setupPeerMesh(roomName) {
     if (!roomName) return;
+    destroyPeerInstances();
     const slug = roomSlug(roomName);
-    const hostId = `chatsysv2_host_${slug}`;
-    createPeerInstance(hostId);
+    P2P_SERVERS.forEach(serverCfg => {
+        const peerId = `${CLIENT_ID}_${slug}_${serverCfg.id}`;
+        createPeerForServer(serverCfg, peerId);
+    });
 }
 
 function joinRoomTransports(roomName) {
@@ -1644,6 +1762,10 @@ function joinRoomTransports(roomName) {
     }
     setupNtfyStreams(roomName);
     setupPeerMesh(roomName);
+    broadcastPacket("presence", {
+        vc: getLocalVcPayload(),
+        roomMeta: getRoomMetaPayload(roomName)
+    }, roomName);
     broadcastPacket("sync_request", {
         vc: getLocalVcPayload(),
         roomMeta: getRoomMetaPayload(roomName)
@@ -1683,7 +1805,7 @@ function leaveCurrentRoom(skipBroadcast = false) {
     state.currentRoom = "";
 
     closeNtfyStreams();
-    destroyPeerInstance();
+    destroyPeerInstances();
 
     if (roomName) {
         rebuildRoomParticipants(roomName);
@@ -2093,7 +2215,7 @@ function refreshOverlayInfo() {
     const activeCount = Object.values(transportStatus).filter(v => v === "online").length;
     const totalCount = Object.keys(transportStatus).length;
     if (transportStatusText) {
-        transportStatusText.textContent = `Relays online: ${activeCount}/${totalCount} | ${lastPacketInfo}`;
+        transportStatusText.textContent = `Relays/P2P online: ${activeCount}/${totalCount} | ${lastPacketInfo}`;
     }
 
     if (toggleFavRoomBtn && state.currentRoom) {
@@ -2144,6 +2266,10 @@ function startLoadingIntoRoom(roomName) {
             syncPublicCounts();
             renderTopbar();
             renderRoom();
+            broadcastPacket("presence", {
+                vc: getLocalVcPayload(),
+                roomMeta: getRoomMetaPayload(target)
+            }, target);
         }
     }, 60);
 }
