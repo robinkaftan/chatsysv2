@@ -2,8 +2,11 @@ const STORAGE_KEY = "chatsysv2_state_v5";
 const CLIENT_ID = `peer_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
 const SPEAKING_THRESHOLD = 0.025;
 const PUBLIC_ROOMS = ["Public 1", "Public 2", "Public 3"];
-const MAX_ATTACHED_IMAGES = 4;
-const MAX_IMAGE_DIMENSION = 900;
+const MAX_ATTACHED_IMAGES = 1;
+const MAX_IMAGE_DIMENSION = 480;
+const MAX_IMAGE_CHARS = 75000;
+const IMAGE_CHUNK_SIZE = 14000;
+const IMAGE_TRANSFER_TTL_MS = 30000;
 
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
@@ -64,6 +67,7 @@ const knownRoomMeta = new Map();
 const roomCryptoKeyCache = new Map();
 const blockedMessageUsers = new Set();
 const forceMutedVoiceUsers = new Set();
+const pendingImageTransfers = new Map();
 
 let micStream = null;
 let audioCtx = null;
@@ -165,14 +169,14 @@ const favRoomsDropdown = document.getElementById("favRoomsDropdown");
 const imageFileInput = document.createElement("input");
 imageFileInput.type = "file";
 imageFileInput.accept = "image/*";
-imageFileInput.multiple = true;
+imageFileInput.multiple = false;
 imageFileInput.hidden = true;
 document.body.appendChild(imageFileInput);
 
 function sanitizeImageList(rawImages) {
     if (!Array.isArray(rawImages)) return [];
     return rawImages
-        .filter(src => typeof src === "string" && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(src))
+        .filter(src => typeof src === "string" && /^data:image\/[a-z0-9.+-]+;base64,/i.test(src) && src.length <= MAX_IMAGE_CHARS * 1.5)
         .slice(0, MAX_ATTACHED_IMAGES);
 }
 
@@ -189,33 +193,41 @@ function encodeImageFile(file) {
                 resolve(null);
                 return;
             }
-            if (file.type === "image/gif" && rawDataUrl.length <= 240000) {
-                resolve(rawDataUrl);
-                return;
-            }
             const img = new Image();
             img.onload = () => {
-                let { width, height } = img;
-                if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
-                    const scale = Math.min(MAX_IMAGE_DIMENSION / width, MAX_IMAGE_DIMENSION / height);
-                    width = Math.max(1, Math.round(width * scale));
-                    height = Math.max(1, Math.round(height * scale));
+                let scale = 1;
+                if (img.width > MAX_IMAGE_DIMENSION || img.height > MAX_IMAGE_DIMENSION) {
+                    scale = Math.min(MAX_IMAGE_DIMENSION / img.width, MAX_IMAGE_DIMENSION / img.height);
                 }
                 const canvas = document.createElement("canvas");
-                canvas.width = width;
-                canvas.height = height;
                 const ctx = canvas.getContext("2d");
                 if (!ctx) {
-                    resolve(rawDataUrl);
+                    resolve(rawDataUrl.length <= MAX_IMAGE_CHARS ? rawDataUrl : null);
                     return;
                 }
-                ctx.drawImage(img, 0, 0, width, height);
-                const outType = file.type === "image/png" ? "image/png" : "image/webp";
-                let encoded = canvas.toDataURL(outType, 0.8);
-                if (encoded.length > 220000) {
-                    encoded = canvas.toDataURL("image/jpeg", 0.72);
+
+                const qualities = [0.68, 0.52, 0.36];
+                const scales = [scale, scale * 0.75, scale * 0.5];
+
+                for (const s of scales) {
+                    const w = Math.max(1, Math.round(img.width * s));
+                    const h = Math.max(1, Math.round(img.height * s));
+                    canvas.width = w;
+                    canvas.height = h;
+                    ctx.clearRect(0, 0, w, h);
+                    ctx.drawImage(img, 0, 0, w, h);
+
+                    for (const q of qualities) {
+                        const candidate = canvas.toDataURL("image/jpeg", q);
+                        if (candidate.length <= MAX_IMAGE_CHARS) {
+                            resolve(candidate);
+                            return;
+                        }
+                    }
                 }
-                resolve(encoded);
+
+                const fallback = canvas.toDataURL("image/jpeg", 0.25);
+                resolve(fallback.length <= MAX_IMAGE_CHARS * 1.2 ? fallback : null);
             };
             img.onerror = () => resolve(null);
             img.src = rawDataUrl;
@@ -250,17 +262,136 @@ async function addAttachedFiles(fileList) {
     const files = Array.from(fileList || []).filter(f => f && f.type && f.type.startsWith("image/"));
     if (files.length === 0) return;
 
-    const remainingSlots = MAX_ATTACHED_IMAGES - pendingAttachments.length;
-    if (remainingSlots <= 0) return;
-
-    const toProcess = files.slice(0, remainingSlots);
-    const encodedList = await Promise.all(toProcess.map(encodeImageFile));
-    encodedList.forEach(dataUrl => {
-        if (dataUrl && pendingAttachments.length < MAX_ATTACHED_IMAGES) {
-            pendingAttachments.push(dataUrl);
-        }
-    });
+    pendingAttachments = [];
+    const encoded = await encodeImageFile(files[0]);
+    if (encoded) {
+        pendingAttachments.push(encoded);
+    } else {
+        lastPacketInfo = "Image too large to attach over relay";
+    }
     renderAttachmentPreviews();
+}
+
+function pruneStaleImageTransfers() {
+    const now = Date.now();
+    for (const [transferId, entry] of pendingImageTransfers.entries()) {
+        if (now - entry.updatedAt > IMAGE_TRANSFER_TTL_MS) {
+            pendingImageTransfers.delete(transferId);
+        }
+    }
+}
+
+function splitDataUrlIntoChunks(dataUrl, chunkSize = IMAGE_CHUNK_SIZE) {
+    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) return [];
+    const chunks = [];
+    for (let i = 0; i < dataUrl.length; i += chunkSize) {
+        chunks.push(dataUrl.slice(i, i + chunkSize));
+    }
+    return chunks;
+}
+
+function upsertRoomMessage(roomName, msgObj) {
+    const clean = ensureRoom(roomName);
+    const roomData = state.rooms[clean];
+    const idx = roomData.messages.findIndex(m => m.id === msgObj.id);
+    if (idx >= 0) {
+        roomData.messages[idx] = {
+            ...roomData.messages[idx],
+            ...msgObj,
+            images: sanitizeImageList(msgObj.images ?? roomData.messages[idx].images)
+        };
+    } else {
+        roomData.messages.push({
+            ...msgObj,
+            images: sanitizeImageList(msgObj.images)
+        });
+        roomData.messages.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    }
+}
+
+async function sendChunkedImage(roomName, messageId, dataUrl, author, ts) {
+    const chunks = splitDataUrlIntoChunks(dataUrl);
+    if (chunks.length === 0) return;
+
+    const transferId = `${messageId}_img`;
+    for (let index = 0; index < chunks.length; index++) {
+        lastPacketInfo = `Sending img chunk ${index + 1}/${chunks.length}`;
+        await broadcastPacket("img_chunk", {
+            transferId,
+            messageId,
+            author,
+            ts,
+            index,
+            total: chunks.length,
+            chunk: chunks[index]
+        }, roomName);
+    }
+}
+
+function handleIncomingImageChunk(packet) {
+    pruneStaleImageTransfers();
+    const data = packet.data || {};
+    const transferId = typeof data.transferId === "string" ? data.transferId : "";
+    const messageId = typeof data.messageId === "string" ? data.messageId : transferId;
+    const index = Number.isInteger(data.index) ? data.index : -1;
+    const total = Number.isInteger(data.total) ? data.total : 0;
+    const chunk = typeof data.chunk === "string" ? data.chunk : "";
+
+    if (!transferId || !messageId || index < 0 || total <= 0 || index >= total || !chunk) {
+        return;
+    }
+
+    const roomName = ensureRoom(packet.room);
+    let transfer = pendingImageTransfers.get(transferId);
+    if (!transfer) {
+        transfer = {
+            roomName,
+            messageId,
+            senderId: packet.senderId,
+            author: (data.author || packet.senderName || "Anonymous").slice(0, 20),
+            ts: Number(data.ts) || packet.ts || Date.now(),
+            total,
+            chunks: new Array(total).fill(null),
+            receivedCount: 0,
+            updatedAt: Date.now()
+        };
+        pendingImageTransfers.set(transferId, transfer);
+    }
+
+    if (transfer.total !== total) return;
+
+    if (transfer.chunks[index] === null) {
+        transfer.chunks[index] = chunk;
+        transfer.receivedCount += 1;
+    }
+    transfer.updatedAt = Date.now();
+
+    if (transfer.receivedCount === transfer.total) {
+        const assembled = transfer.chunks.join("");
+        pendingImageTransfers.delete(transferId);
+        const validImages = sanitizeImageList([assembled]);
+        if (validImages.length === 0) return;
+
+        const roomData = state.rooms[roomName];
+        const existing = roomData.messages.find(m => m.id === transfer.messageId);
+        if (existing) {
+            existing.images = sanitizeImageList([...(existing.images || []), ...validImages]);
+        } else {
+            upsertRoomMessage(roomName, {
+                id: transfer.messageId,
+                senderId: transfer.senderId,
+                author: transfer.author,
+                text: "",
+                images: validImages,
+                ts: transfer.ts,
+                sending: false
+            });
+        }
+
+        if (state.currentRoom === roomName) {
+            renderRoom();
+        }
+    }
 }
 
 function isPublicRoom(roomName) {
@@ -924,20 +1055,26 @@ function applyIncomingPacket(packet) {
 
     if (packet.type === "chat") {
         const msgId = packet.packetId;
-        const alreadyStored = roomData.messages.some(m => m.id === msgId);
         const text = typeof packet.data?.text === "string" ? packet.data.text.slice(0, 400) : "";
         const images = sanitizeImageList(packet.data?.images);
-        if (!alreadyStored && (text.trim() || images.length > 0)) {
-            roomData.messages.push({
-                id: msgId,
-                senderId: packet.senderId,
-                author: (packet.senderName || "Anonymous").slice(0, 20),
-                text,
-                images,
-                ts: packet.ts || Date.now(),
-                sending: false
-            });
+        if (text.trim() || images.length > 0) {
+            const existing = roomData.messages.find(m => m.id === msgId);
+            if (!existing) {
+                upsertRoomMessage(roomName, {
+                    id: msgId,
+                    senderId: packet.senderId,
+                    author: (packet.senderName || "Anonymous").slice(0, 20),
+                    text,
+                    images,
+                    ts: packet.ts || Date.now(),
+                    sending: false
+                });
+            } else if (images.length > 0) {
+                existing.images = sanitizeImageList([...(existing.images || []), ...images]);
+            }
         }
+    } else if (packet.type === "img_chunk") {
+        handleIncomingImageChunk(packet);
     } else if (packet.type === "sync_request") {
         if (!sections.room?.hidden && state.currentRoom === roomName) {
             broadcastPacket("presence", {
@@ -1718,15 +1855,17 @@ async function sendCurrentMessage() {
 
     const roomData = state.rooms[roomName];
     const cleanText = trimmed ? rawText.slice(0, 400) : "";
-    const tempId = `${CLIENT_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const author = getActiveUsername();
+    const msgTs = Date.now();
+    const tempId = `${CLIENT_ID}_${msgTs}_${Math.random().toString(36).slice(2, 8)}`;
 
     const messageEntry = {
         id: tempId,
         senderId: CLIENT_ID,
-        author: getActiveUsername(),
+        author,
         text: cleanText,
         images: attachedImages,
-        ts: Date.now(),
+        ts: msgTs,
         sending: true
     };
 
@@ -1736,22 +1875,29 @@ async function sendCurrentMessage() {
     clearPendingAttachments();
     renderRoom();
 
-    const packet = await createSignedPacket(roomName, "chat", {
-        text: cleanText,
-        images: attachedImages,
-        vc: getLocalVcPayload()
-    });
-    packet.packetId = tempId;
-    packet.tag = await computePacketTag(packet);
+    if (cleanText.length > 0) {
+        const packet = await createSignedPacket(roomName, "chat", {
+            text: cleanText,
+            vc: getLocalVcPayload()
+        });
+        packet.packetId = tempId;
+        packet.ts = msgTs;
+        packet.tag = await computePacketTag(packet);
 
-    seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
-    lastPacketInfo = `Encrypting & sending chat [tag ${packet.tag.slice(0, 8)}]`;
+        seenPackets.set(`${packet.packetId}:${packet.tag}`, Date.now());
+        lastPacketInfo = `Encrypting & sending chat [tag ${packet.tag.slice(0, 8)}]`;
 
-    await dispatchSignedPacket(packet, roomName);
+        await dispatchSignedPacket(packet, roomName);
+    }
+
+    for (const imgDataUrl of attachedImages) {
+        await sendChunkedImage(roomName, tempId, imgDataUrl, author, msgTs);
+    }
 
     messageEntry.sending = false;
-    messageEntry.ts = packet.ts;
-    lastPacketInfo = `Sent encrypted chat [tag ${packet.tag.slice(0, 8)}]`;
+    lastPacketInfo = attachedImages.length > 0
+        ? `Sent chunked image message [${tempId.slice(-8)}]`
+        : `Sent encrypted chat [${tempId.slice(-8)}]`;
     renderRoom();
 }
 
@@ -1991,6 +2137,7 @@ clearDataBtn?.addEventListener("click", () => {
     stopMicCapture();
     clearHostTimers();
     clearPendingAttachments();
+    pendingImageTransfers.clear();
     blockedMessageUsers.clear();
     forceMutedVoiceUsers.clear();
     roomHostId = null;
@@ -2043,6 +2190,7 @@ setupMqttTransports();
 
 heartbeatInterval = setInterval(() => {
     pruneStalePeers();
+    pruneStaleImageTransfers();
     if (hasLoggedIn && state.currentRoom) {
         broadcastPacket("presence", {
             vc: getLocalVcPayload(),
