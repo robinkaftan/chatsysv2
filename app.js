@@ -1575,6 +1575,7 @@ function setupNtfyStreams(roomName) {
                 refreshOverlayInfo();
             };
             es.onmessage = event => {
+                transportStatus[srv.id] = "online";
                 try {
                     const envelope = JSON.parse(event.data);
                     if (envelope?.message) {
