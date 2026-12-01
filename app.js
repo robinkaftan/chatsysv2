@@ -2,6 +2,8 @@ const STORAGE_KEY = "chatsysv2_state_v5";
 const CLIENT_ID = `peer_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
 const SPEAKING_THRESHOLD = 0.025;
 const PUBLIC_ROOMS = ["Public 1", "Public 2", "Public 3"];
+const MAX_ATTACHED_IMAGES = 4;
+const MAX_IMAGE_DIMENSION = 900;
 
 const MQTT_BROKERS = [
     { id: "emqx", url: "wss://broker.emqx.io:8084/mqtt" },
@@ -56,6 +58,7 @@ let roomHostId = null;
 let hostFailoverTimer = null;
 let sessionCloseTimer = null;
 let sessionClosing = false;
+let pendingAttachments = [];
 
 const knownRoomMeta = new Map();
 const roomCryptoKeyCache = new Map();
@@ -131,6 +134,9 @@ const roomIDDisplay = document.getElementById("roomIDDisplay");
 const userListEl = document.getElementById("userList");
 const vcUserListEl = document.getElementById("vcUserList");
 const messagesEl = document.querySelector(".messages");
+const msgBoxEl = document.querySelector(".msgbox");
+const imagesAttachedEl = document.querySelector(".images-attached");
+const attachImgBtn = document.querySelector(".attachimg");
 const msgInputEl = document.querySelector(".msginput");
 const msgSendBtn = document.querySelector(".msgsend");
 const callControlBtn = document.getElementById("callControlBtn");
@@ -155,6 +161,107 @@ const favRoomsOnlineNotice = document.getElementById("favRoomsOnlineNotice");
 const favRoomsOnlineCount = document.getElementById("favRoomsOnlineCount");
 const favRoomsOnlineS = document.getElementById("favRoomsOnlineS");
 const favRoomsDropdown = document.getElementById("favRoomsDropdown");
+
+const imageFileInput = document.createElement("input");
+imageFileInput.type = "file";
+imageFileInput.accept = "image/*";
+imageFileInput.multiple = true;
+imageFileInput.hidden = true;
+document.body.appendChild(imageFileInput);
+
+function sanitizeImageList(rawImages) {
+    if (!Array.isArray(rawImages)) return [];
+    return rawImages
+        .filter(src => typeof src === "string" && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(src))
+        .slice(0, MAX_ATTACHED_IMAGES);
+}
+
+function encodeImageFile(file) {
+    return new Promise(resolve => {
+        if (!file || !file.type.startsWith("image/")) {
+            resolve(null);
+            return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+            const rawDataUrl = reader.result;
+            if (typeof rawDataUrl !== "string") {
+                resolve(null);
+                return;
+            }
+            if (file.type === "image/gif" && rawDataUrl.length <= 240000) {
+                resolve(rawDataUrl);
+                return;
+            }
+            const img = new Image();
+            img.onload = () => {
+                let { width, height } = img;
+                if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
+                    const scale = Math.min(MAX_IMAGE_DIMENSION / width, MAX_IMAGE_DIMENSION / height);
+                    width = Math.max(1, Math.round(width * scale));
+                    height = Math.max(1, Math.round(height * scale));
+                }
+                const canvas = document.createElement("canvas");
+                canvas.width = width;
+                canvas.height = height;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) {
+                    resolve(rawDataUrl);
+                    return;
+                }
+                ctx.drawImage(img, 0, 0, width, height);
+                const outType = file.type === "image/png" ? "image/png" : "image/webp";
+                let encoded = canvas.toDataURL(outType, 0.8);
+                if (encoded.length > 220000) {
+                    encoded = canvas.toDataURL("image/jpeg", 0.72);
+                }
+                resolve(encoded);
+            };
+            img.onerror = () => resolve(null);
+            img.src = rawDataUrl;
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+    });
+}
+
+function renderAttachmentPreviews() {
+    if (!imagesAttachedEl) return;
+    imagesAttachedEl.innerHTML = "";
+    pendingAttachments.forEach((src, index) => {
+        const img = document.createElement("img");
+        img.src = src;
+        img.alt = `Attachment ${index + 1}`;
+        img.title = "Click to remove image";
+        img.addEventListener("click", () => {
+            pendingAttachments.splice(index, 1);
+            renderAttachmentPreviews();
+        });
+        imagesAttachedEl.appendChild(img);
+    });
+}
+
+function clearPendingAttachments() {
+    pendingAttachments = [];
+    renderAttachmentPreviews();
+}
+
+async function addAttachedFiles(fileList) {
+    const files = Array.from(fileList || []).filter(f => f && f.type && f.type.startsWith("image/"));
+    if (files.length === 0) return;
+
+    const remainingSlots = MAX_ATTACHED_IMAGES - pendingAttachments.length;
+    if (remainingSlots <= 0) return;
+
+    const toProcess = files.slice(0, remainingSlots);
+    const encodedList = await Promise.all(toProcess.map(encodeImageFile));
+    encodedList.forEach(dataUrl => {
+        if (dataUrl && pendingAttachments.length < MAX_ATTACHED_IMAGES) {
+            pendingAttachments.push(dataUrl);
+        }
+    });
+    renderAttachmentPreviews();
+}
 
 function isPublicRoom(roomName) {
     const clean = (roomName || "").trim().slice(0, 20);
@@ -558,6 +665,7 @@ function appendSystemMessage(roomName, text) {
         id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         author: "System",
         text,
+        images: [],
         ts: Date.now(),
         sending: false,
         system: true
@@ -817,12 +925,15 @@ function applyIncomingPacket(packet) {
     if (packet.type === "chat") {
         const msgId = packet.packetId;
         const alreadyStored = roomData.messages.some(m => m.id === msgId);
-        if (!alreadyStored && packet.data?.text) {
+        const text = typeof packet.data?.text === "string" ? packet.data.text.slice(0, 400) : "";
+        const images = sanitizeImageList(packet.data?.images);
+        if (!alreadyStored && (text.trim() || images.length > 0)) {
             roomData.messages.push({
                 id: msgId,
                 senderId: packet.senderId,
                 author: (packet.senderName || "Anonymous").slice(0, 20),
-                text: String(packet.data.text).slice(0, 400),
+                text,
+                images,
                 ts: packet.ts || Date.now(),
                 sending: false
             });
@@ -842,13 +953,17 @@ function applyIncomingPacket(packet) {
         const incoming = Array.isArray(packet.data?.messages) ? packet.data.messages : [];
         let added = false;
         incoming.forEach(m => {
-            if (!m?.id || !m?.text) return;
+            if (!m?.id) return;
+            const text = typeof m.text === "string" ? m.text.slice(0, 400) : "";
+            const images = sanitizeImageList(m.images);
+            if (!text.trim() && images.length === 0) return;
             if (!roomData.messages.some(existing => existing.id === m.id)) {
                 roomData.messages.push({
                     id: m.id,
                     senderId: m.senderId || "",
                     author: String(m.author || "Anonymous").slice(0, 20),
-                    text: String(m.text).slice(0, 400),
+                    text,
+                    images,
                     ts: m.ts || Date.now(),
                     sending: false
                 });
@@ -1122,6 +1237,7 @@ function joinRoomTransports(roomName) {
 function leaveCurrentRoom(skipBroadcast = false) {
     const roomName = state.currentRoom;
     clearHostTimers();
+    clearPendingAttachments();
     roomHostId = null;
 
     if (roomName) {
@@ -1478,20 +1594,34 @@ function renderRoom() {
         authorEl.className = "message-name";
         authorEl.textContent = msg.author;
 
-        const contentEl = document.createElement("p");
-        contentEl.className = "message-content";
-        contentEl.style.color = msg.sending ? "var(--hr)" : "";
-        const lines = String(msg.text).split("\n");
-        lines.forEach((line, i) => {
-            contentEl.appendChild(document.createTextNode(line));
-            if (i < lines.length - 1) {
-                contentEl.appendChild(document.createElement("br"));
-            }
-        });
-
         wrapper.appendChild(canvas);
         wrapper.appendChild(authorEl);
-        wrapper.appendChild(contentEl);
+
+        const textStr = typeof msg.text === "string" ? msg.text : "";
+        if (textStr.trim().length > 0) {
+            const contentEl = document.createElement("p");
+            contentEl.className = "message-content";
+            contentEl.style.color = msg.sending ? "var(--hr)" : "";
+            const lines = textStr.split("\n");
+            lines.forEach((line, i) => {
+                contentEl.appendChild(document.createTextNode(line));
+                if (i < lines.length - 1) {
+                    contentEl.appendChild(document.createElement("br"));
+                }
+            });
+            wrapper.appendChild(contentEl);
+        }
+
+        const msgImages = sanitizeImageList(msg.images);
+        msgImages.forEach(src => {
+            const imgEl = document.createElement("img");
+            imgEl.className = "message-content-img";
+            imgEl.src = src;
+            imgEl.alt = "Attached image";
+            imgEl.loading = "lazy";
+            wrapper.appendChild(imgEl);
+        });
+
         messagesEl.appendChild(wrapper);
     });
 
@@ -1553,6 +1683,7 @@ function startLoadingIntoRoom(roomName) {
     const target = ensureRoom(roomName);
     clearInterval(loadingTimer);
     clearHostTimers();
+    clearPendingAttachments();
     showSection("loading");
 
     let step = 0;
@@ -1579,13 +1710,14 @@ async function sendCurrentMessage() {
     if (sessionClosing) return;
     const rawText = msgInputEl.value;
     const trimmed = rawText.trim();
-    if (!trimmed || !state.currentRoom) return;
+    const attachedImages = [...pendingAttachments];
+    if ((!trimmed && attachedImages.length === 0) || !state.currentRoom) return;
 
     const roomName = ensureRoom(state.currentRoom);
     if (!isPublicRoom(roomName) && !getCurrentRoomHostId(roomName)) return;
 
     const roomData = state.rooms[roomName];
-    const cleanText = rawText.slice(0, 400);
+    const cleanText = trimmed ? rawText.slice(0, 400) : "";
     const tempId = `${CLIENT_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     const messageEntry = {
@@ -1593,6 +1725,7 @@ async function sendCurrentMessage() {
         senderId: CLIENT_ID,
         author: getActiveUsername(),
         text: cleanText,
+        images: attachedImages,
         ts: Date.now(),
         sending: true
     };
@@ -1600,10 +1733,12 @@ async function sendCurrentMessage() {
     roomData.messages.push(messageEntry);
     msgInputEl.value = "";
     msgInputEl.style.height = "auto";
+    clearPendingAttachments();
     renderRoom();
 
     const packet = await createSignedPacket(roomName, "chat", {
         text: cleanText,
+        images: attachedImages,
         vc: getLocalVcPayload()
     });
     packet.packetId = tempId;
@@ -1619,6 +1754,45 @@ async function sendCurrentMessage() {
     lastPacketInfo = `Sent encrypted chat [tag ${packet.tag.slice(0, 8)}]`;
     renderRoom();
 }
+
+attachImgBtn?.addEventListener("click", () => {
+    if (pendingAttachments.length >= MAX_ATTACHED_IMAGES) return;
+    imageFileInput.value = "";
+    imageFileInput.click();
+});
+
+imageFileInput.addEventListener("change", async () => {
+    if (imageFileInput.files?.length) {
+        await addAttachedFiles(imageFileInput.files);
+    }
+    imageFileInput.value = "";
+});
+
+msgInputEl?.addEventListener("paste", async e => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageFiles = items
+        .filter(item => item.kind === "file" && item.type.startsWith("image/"))
+        .map(item => item.getAsFile())
+        .filter(Boolean);
+    if (imageFiles.length > 0) {
+        e.preventDefault();
+        await addAttachedFiles(imageFiles);
+    }
+});
+
+msgBoxEl?.addEventListener("dragover", e => {
+    if (Array.from(e.dataTransfer?.types || []).includes("Files")) {
+        e.preventDefault();
+    }
+});
+
+msgBoxEl?.addEventListener("drop", async e => {
+    const files = Array.from(e.dataTransfer?.files || []).filter(f => f.type.startsWith("image/"));
+    if (files.length > 0) {
+        e.preventDefault();
+        await addAttachedFiles(files);
+    }
+});
 
 enterRoomPasswordBtn?.addEventListener("click", () => {
     const target = pendingRoomName;
@@ -1816,6 +1990,7 @@ overlaysSection?.addEventListener("click", e => {
 clearDataBtn?.addEventListener("click", () => {
     stopMicCapture();
     clearHostTimers();
+    clearPendingAttachments();
     blockedMessageUsers.clear();
     forceMutedVoiceUsers.clear();
     roomHostId = null;
