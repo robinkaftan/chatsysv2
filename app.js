@@ -63,6 +63,11 @@ let hostFailoverTimer = null;
 let sessionCloseTimer = null;
 let sessionClosing = false;
 let pendingAttachments = [];
+let notificationPermissionRequested = false;
+
+const prevFavOnlineRooms = new Set();
+const prevRoomPeerIds = new Map();
+const prevRoomVcPeerIds = new Map();
 
 const knownRoomMeta = new Map();
 const roomCryptoKeyCache = new Map();
@@ -173,6 +178,104 @@ imageFileInput.accept = "image/*";
 imageFileInput.multiple = false;
 imageFileInput.hidden = true;
 document.body.appendChild(imageFileInput);
+
+async function ensureNotificationPermission() {
+    if (!("Notification" in window)) return false;
+    if (Notification.permission === "granted") return true;
+    if (Notification.permission === "denied") return false;
+    if (!notificationPermissionRequested) {
+        notificationPermissionRequested = true;
+        try {
+            const res = await Notification.requestPermission();
+            return res === "granted";
+        } catch {
+            return false;
+        }
+    }
+    return false;
+}
+
+async function sendTabNotification(title, body, tag) {
+    if (!document.hidden) return;
+    if (!("Notification" in window)) return;
+    const allowed = Notification.permission === "granted" || await ensureNotificationPermission();
+    if (!allowed) return;
+    try {
+        const n = new Notification(title, {
+            body,
+            tag,
+            renotify: true
+        });
+        n.onclick = () => {
+            window.focus();
+            n.close();
+        };
+    } catch {}
+}
+
+function evaluateRoomMembershipNotifications(roomName) {
+    const clean = ensureRoom(roomName);
+    const roomPeers = onlinePeersByRoom.get(clean);
+    const currentPeerIds = new Set();
+    const currentVcPeerIds = new Set();
+
+    if (roomPeers) {
+        for (const [peerId, info] of roomPeers.entries()) {
+            if (peerId === CLIENT_ID) continue;
+            currentPeerIds.add(peerId);
+            if (info.inCall) {
+                currentVcPeerIds.add(peerId);
+            }
+        }
+    }
+
+    const prevPeers = prevRoomPeerIds.get(clean) || new Set();
+    const prevVcPeers = prevRoomVcPeerIds.get(clean) || new Set();
+
+    if (state.currentRoom === clean) {
+        for (const peerId of currentPeerIds) {
+            if (!prevPeers.has(peerId)) {
+                const name = roomPeers?.get(peerId)?.name || "Anonymous";
+                sendTabNotification(`${clean} — User joined`, `${name} joined ${clean}`, `join_${clean}_${peerId}`);
+            }
+        }
+
+        for (const peerId of prevPeers) {
+            if (!currentPeerIds.has(peerId)) {
+                sendTabNotification(`${clean} — User left`, `A user left ${clean}`, `leave_${clean}_${peerId}`);
+            }
+        }
+
+        if (inCall) {
+            for (const peerId of currentVcPeerIds) {
+                if (!prevVcPeers.has(peerId)) {
+                    const name = roomPeers?.get(peerId)?.name || "Anonymous";
+                    sendTabNotification(`${clean} — Voice chat`, `${name} joined voice chat`, `vc_${clean}_${peerId}`);
+                }
+            }
+        }
+    }
+
+    prevRoomPeerIds.set(clean, currentPeerIds);
+    prevRoomVcPeerIds.set(clean, currentVcPeerIds);
+}
+
+function evaluateFavoriteRoomNotifications() {
+    const favs = new Set(state.favoriteRooms || []);
+    const currentlyOnline = new Set();
+
+    favs.forEach(roomName => {
+        if (getRoomActiveCount(roomName) > 0 && state.currentRoom !== roomName) {
+            currentlyOnline.add(roomName);
+            if (!prevFavOnlineRooms.has(roomName)) {
+                sendTabNotification("Favorite room online", `${roomName} is now active`, `fav_${roomName}`);
+            }
+        }
+    });
+
+    prevFavOnlineRooms.clear();
+    currentlyOnline.forEach(r => prevFavOnlineRooms.add(r));
+}
 
 function isOnMainMenu() {
     return Boolean(!sections.idEntry?.hidden || !sections.login?.hidden);
@@ -774,7 +877,9 @@ function removePeerFromRoom(roomName, senderId, remotePeerId = null) {
     }
 
     rebuildRoomParticipants(clean);
+    evaluateRoomMembershipNotifications(clean);
     syncPublicCounts();
+    evaluateFavoriteRoomNotifications();
     renderTopbar();
     if (state.currentRoom === clean) {
         renderRoom();
@@ -865,10 +970,12 @@ function pruneStalePeers() {
             }
         }
         rebuildRoomParticipants(roomName);
+        evaluateRoomMembershipNotifications(roomName);
     }
 
     if (changed) {
         syncPublicCounts();
+        evaluateFavoriteRoomNotifications();
         renderTopbar();
         renderRoom();
     }
@@ -992,6 +1099,11 @@ function applyIncomingPacket(packet) {
                     ts: packet.ts || Date.now(),
                     sending: false
                 });
+                if (!isMessageBlocked(packet.senderId, packet.senderName)) {
+                    const authorLabel = (packet.senderName || "Anonymous").slice(0, 20);
+                    const preview = text.trim() || (images.length > 0 ? "Sent an image" : "New message");
+                    sendTabNotification(`${authorLabel} in ${roomName}`, preview, `msg_${msgId}`);
+                }
             } else if (images.length > 0) {
                 existing.images = sanitizeImageList([...(existing.images || []), ...images]);
             }
@@ -1034,7 +1146,9 @@ function applyIncomingPacket(packet) {
     }
 
     rebuildRoomParticipants(roomName);
+    evaluateRoomMembershipNotifications(roomName);
     syncPublicCounts();
+    evaluateFavoriteRoomNotifications();
     renderTopbar();
     if (state.currentRoom === roomName) {
         renderRoom();
@@ -1300,6 +1414,8 @@ function joinRoomTransports(roomName) {
     const slug = roomSlug(roomName);
     onlinePeersByRoom.delete(slug);
     onlinePeersByRoom.delete(roomName);
+    prevRoomPeerIds.set(roomName, new Set());
+    prevRoomVcPeerIds.set(roomName, new Set());
     for (const client of mqttClients.values()) {
         if (client && client.connected) {
             client.subscribe(`chatsysv2/rooms/${slug}`);
@@ -1352,9 +1468,12 @@ async function leaveCurrentRoom(skipBroadcast = false) {
 
     if (roomName) {
         onlinePeersByRoom.delete(roomName);
+        prevRoomPeerIds.delete(roomName);
+        prevRoomVcPeerIds.delete(roomName);
         rebuildRoomParticipants(roomName);
     }
     syncPublicCounts();
+    evaluateFavoriteRoomNotifications();
     renderTopbar();
     renderRoom();
     showSection("idEntry");
@@ -1748,7 +1867,8 @@ function refreshOverlayInfo() {
     }
 }
 
-function setUsernameAndProceed(newName, nextSection = "idEntry") {
+async function setUsernameAndProceed(newName, nextSection = "idEntry") {
+    await ensureNotificationPermission();
     const cleaned = (newName || "Anonymous").trim().slice(0, 20) || "Anonymous";
     state.username = cleaned;
     hasLoggedIn = true;
@@ -1764,6 +1884,7 @@ function setUsernameAndProceed(newName, nextSection = "idEntry") {
 }
 
 function startLoadingIntoRoom(roomName) {
+    ensureNotificationPermission();
     const target = ensureRoom(roomName);
     clearInterval(loadingTimer);
     clearHostTimers();
@@ -2006,6 +2127,7 @@ msgInputEl?.addEventListener("keydown", e => {
 });
 
 callControlBtn?.addEventListener("click", async () => {
+    await ensureNotificationPermission();
     inCall = !inCall;
     if (inCall) {
         muted = false;
@@ -2080,6 +2202,9 @@ clearDataBtn?.addEventListener("click", () => {
     blockedMessageUsers.clear();
     forceMutedVoiceUsers.clear();
     onlinePeersByRoom.clear();
+    prevFavOnlineRooms.clear();
+    prevRoomPeerIds.clear();
+    prevRoomVcPeerIds.clear();
     roomHostId = null;
     inCall = false;
     muted = false;
@@ -2107,6 +2232,7 @@ toggleFavRoomBtn?.addEventListener("click", () => {
         state.favoriteRooms.push(room);
     }
     saveState();
+    evaluateFavoriteRoomNotifications();
     renderTopbar();
     renderRoom();
     refreshOverlayInfo();
