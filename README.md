@@ -10,4 +10,8 @@ All of them run in sync. This questionable networking decision was made to work 
 
 Very privacy focused, but still safe enough. Easy to use interface.
 
+#
+
+Referencing the LISCENCE file, please do not copy or modify my app. Feel free to embed it and use it, but copying or modifying it goes over the line.
+
 ##### i dont have anything left to say stop reading
