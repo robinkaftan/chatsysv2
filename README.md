@@ -1,5 +1,7 @@
 # chatsysv2
 
+<img width="32" height="32" alt="favicon" src="https://github.com/user-attachments/assets/2d9e8de9-2dd6-49d6-a096-ddcd09411240" />
+
 Very cool chat system, based on being serverless. (As in data storage).
 
 Runs using PeerJS, Mosquitto and something else i forgor...
