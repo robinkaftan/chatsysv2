@@ -14,4 +14,8 @@ Very privacy focused, but still safe enough. Easy to use interface.
 
 Referencing the LISCENCE file, please do not copy or modify my app. Feel free to embed it and use it, but copying or modifying it goes over the line.
 
+```
+  <iframe src="https://robinkaftan.github.io/chatsysv2/" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox" allow="clipboard-write; microphone;></iframe>
+```
+
 ##### i dont have anything left to say stop reading
